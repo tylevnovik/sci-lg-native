@@ -492,6 +492,79 @@ bool ModelData::load(const char* model_bin_path, const char* vectors_path, const
         ner_moves[i].label_hash = nm[i].arr[1].as_u64();
     }
 
+    // Load native tokenizer metadata & Unicode tables (optional for backwards compat)
+    const auto& tok_j = root.at("tokenizer");
+    const auto& uni_j = root.at("unicode_tables");
+    if (tok_j.type == JsonVal::Object && uni_j.type == JsonVal::Object) {
+        tok.prefix_pcre2 = tok_j.at("prefix_pcre2").s;
+        tok.suffix_pcre2 = tok_j.at("suffix_pcre2").s;
+        tok.infix_pcre2  = tok_j.at("infix_pcre2").s;
+
+        for (const auto& kv : root.at("symbols_by_str").obj) {
+            tok.symbols_by_str.emplace(kv.first, kv.second.as_u64());
+        }
+        for (const auto& kv : root.at("base_norms").obj) {
+            tok.base_norms.emplace(kv.first, kv.second.s);
+        }
+
+        auto load_ranges = [](const JsonVal& a, std::vector<CodepointRange>& dst) {
+            dst.reserve(a.arr.size());
+            for (const auto& r : a.arr) {
+                dst.push_back({static_cast<uint32_t>(r.arr[0].as_u64()),
+                               static_cast<uint32_t>(r.arr[1].as_u64())});
+            }
+        };
+        load_ranges(uni_j.at("alpha_ranges"), tok.alpha_ranges);
+        load_ranges(uni_j.at("upper_ranges"), tok.upper_ranges);
+        load_ranges(uni_j.at("lower_ranges"), tok.lower_ranges);
+        load_ranges(uni_j.at("digit_ranges"), tok.digit_ranges);
+        load_ranges(uni_j.at("space_ranges"), tok.space_ranges);
+        for (const auto& kv : uni_j.at("upper_to_lower").arr) {
+            tok.upper_to_lower.emplace(static_cast<uint32_t>(kv.arr[0].as_u64()),
+                                       static_cast<uint32_t>(kv.arr[1].as_u64()));
+        }
+
+        load_ranges(tok_j.at("icon_ranges"), tok.icon_ranges);
+        load_ranges(tok_j.at("cc_alpha_lower_ranges"), tok.cc_alpha_lower_ranges);
+        load_ranges(tok_j.at("cc_alpha_upper_ranges"), tok.cc_alpha_upper_ranges);
+        load_ranges(tok_j.at("cc_alpha_ranges"), tok.cc_alpha_ranges);
+        for (const auto& s : tok_j.at("currencies").arr) tok.currencies.push_back(s.s);
+        for (const auto& s : tok_j.at("units").arr) tok.units.push_back(s.s);
+        for (const auto& q : tok_j.at("quote_cps").arr) {
+            tok.quote_cps.push_back(static_cast<uint32_t>(q.as_u64()));
+        }
+        std::sort(tok.quote_cps.begin(), tok.quote_cps.end());
+        tok.build_ascii_lut();
+
+        // Precompute features for all 1,367 special tokenizer exceptions
+        for (const auto& kv : tok_j.at("exceptions").obj) {
+            uint64_t key = tok.spacy_hash(kv.first.data(), kv.first.size());
+            std::vector<ExceptionToken> parts;
+            parts.reserve(kv.second.arr.size());
+            for (const auto& item : kv.second.arr) {
+                ExceptionToken et;
+                et.orth = item.at("orth").s;
+                const auto& nj = item.at("norm");
+                if (nj.type == JsonVal::String) et.norm = nj.s;
+                CachedLexToken ct;
+                tok.compute_token_features(et.orth.data(), et.orth.size(), ct, this);
+                et.orth_h   = ct.orth_h;
+                et.prefix_h = ct.prefix_h;
+                et.suffix_h = ct.suffix_h;
+                et.shape_h  = ct.shape_h;
+                et.lower_h  = ct.lower_h;
+                et.is_space = ct.is_space;
+                et.row_id   = ct.row_id;
+                et.norm_h   = !et.norm.empty()
+                              ? tok.spacy_hash(et.norm.data(), et.norm.size())
+                              : ct.norm_h;
+                parts.push_back(std::move(et));
+            }
+            tok.exceptions.emplace(key, std::move(parts));
+        }
+        tok.loaded = true;
+    }
+
     return true;
 }
 

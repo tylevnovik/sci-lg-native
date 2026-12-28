@@ -1,6 +1,7 @@
 # Build & release outputs
 build/
 dist/
+third_party/
 
 # Exported model binaries, indexes & generated corpora (do not redistribute model weights)
 data/

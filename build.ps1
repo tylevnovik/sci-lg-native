@@ -6,7 +6,49 @@ param(
 $ErrorActionPreference = 'Stop'
 $proj = Split-Path -Parent $MyInvocation.MyCommand.Path
 $build = Join-Path $proj 'build'
-New-Item -ItemType Directory -Force -Path $build | Out-Null
+$tp = Join-Path $proj 'third_party'
+$pcreSrc = Join-Path $tp 'pcre2-10.44\src'
+$pcreBuild = Join-Path $build 'pcre2'
+New-Item -ItemType Directory -Force -Path $build, $tp, $pcreBuild | Out-Null
+
+# Ensure PCRE2 10.44 source is available (Route A exact regex tokenizer)
+if (-not (Test-Path "$pcreSrc\pcre2.h.generic")) {
+    Write-Host "[0/4] Downloading PCRE2 10.44..."
+    $tar = Join-Path $tp 'pcre2-10.44.tar.gz'
+    curl.exe -fsSL -o $tar "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.44/pcre2-10.44.tar.gz"
+    tar.exe -xzf $tar -C $tp
+    Remove-Item -Force $tar
+}
+if (-not (Test-Path "$pcreBuild\pcre2.h")) {
+    Copy-Item "$pcreSrc\pcre2.h.generic" "$pcreBuild\pcre2.h" -Force
+}
+if (-not (Test-Path "$pcreBuild\pcre2_chartables.c")) {
+    Copy-Item "$pcreSrc\pcre2_chartables.c.dist" "$pcreBuild\pcre2_chartables.c" -Force
+}
+if (-not (Test-Path "$pcreBuild\config.h")) {
+    @"
+#define HAVE_STDINT_H 1
+#define HAVE_INTTYPES_H 1
+#define HAVE_MEMMOVE 1
+#define HAVE_STRERROR 1
+#define HAVE_WINDOWS_H 1
+#define PCRE2_EXPORT
+#define SUPPORT_PCRE2_8 1
+#define SUPPORT_UNICODE 1
+#define SUPPORT_JIT 1
+#define LINK_SIZE 2
+#define HEAP_LIMIT 20000000
+#define MATCH_LIMIT 10000000
+#define MATCH_LIMIT_DEPTH 10000000
+#define MAX_NAME_COUNT 10000
+#define MAX_NAME_SIZE 128
+#define MAX_VARLOOKBEHIND 255
+#define NEWLINE_DEFAULT 2
+#define PARENS_NEST_LIMIT 250
+#define PCRE2GREP_BUFSIZE 20480
+#define PCRE2GREP_MAX_BUFSIZE 1048576
+"@ | Set-Content -Path "$pcreBuild\config.h" -Encoding ASCII
+}
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vsInstall = $null
@@ -29,7 +71,31 @@ $rocmBin = Join-Path $RocmPath 'bin'
 $rocmInc = Join-Path $RocmPath 'include'
 $rocmLib = Join-Path $RocmPath 'lib'
 
-Write-Host "=== Building sci_lg_cpu.dll, sci_lg_bench.exe, and sci_lg_gpu.dll ==="
+$pcreFiles = @(
+    "pcre2_auto_possess.c", "pcre2_chkdint.c", "pcre2_compile.c", "pcre2_config.c",
+    "pcre2_context.c", "pcre2_convert.c", "pcre2_dfa_match.c", "pcre2_error.c",
+    "pcre2_extuni.c", "pcre2_find_bracket.c", "pcre2_jit_compile.c", "pcre2_maketables.c",
+    "pcre2_match.c", "pcre2_match_data.c", "pcre2_newline.c", "pcre2_ord2utf.c",
+    "pcre2_pattern_info.c", "pcre2_script_run.c", "pcre2_serialize.c", "pcre2_string_utils.c",
+    "pcre2_study.c", "pcre2_substitute.c", "pcre2_substring.c", "pcre2_tables.c",
+    "pcre2_ucd.c", "pcre2_valid_utf.c", "pcre2_xclass.c"
+)
+
+$pcreCompileCmds = ""
+if (-not (Test-Path "$build\pcre2_8.lib")) {
+    $objs = @()
+    foreach ($f in $pcreFiles) {
+        $obj = "$pcreBuild\$($f -replace '\.c$','.obj')"
+        $objs += "`"$obj`""
+        $pcreCompileCmds += "`"$rocmBin\clang.exe`" -O3 -DNDEBUG -march=znver4 -DHAVE_CONFIG_H -DPCRE2_STATIC -DPCRE2_CODE_UNIT_WIDTH=8 -D_CRT_SECURE_NO_WARNINGS -I`"$pcreBuild`" -I`"$pcreSrc`" -c `"$pcreSrc\$f`" -o `"$obj`"`r`nif errorlevel 1 exit /b 1`r`n"
+    }
+    $ctObj = "$pcreBuild\pcre2_chartables.obj"
+    $objs += "`"$ctObj`""
+    $pcreCompileCmds += "`"$rocmBin\clang.exe`" -O3 -DNDEBUG -march=znver4 -DHAVE_CONFIG_H -DPCRE2_STATIC -DPCRE2_CODE_UNIT_WIDTH=8 -D_CRT_SECURE_NO_WARNINGS -I`"$pcreBuild`" -I`"$pcreSrc`" -c `"$pcreBuild\pcre2_chartables.c`" -o `"$ctObj`"`r`nif errorlevel 1 exit /b 1`r`n"
+    $pcreCompileCmds += "`"$rocmBin\llvm-ar.exe`" rcs `"$build\pcre2_8.lib`" $($objs -join ' ')`r`nif errorlevel 1 exit /b 1`r`n"
+}
+
+Write-Host "=== Building PCRE2-JIT + sci_lg_cpu.dll + sci_lg_bench.exe + sci_lg.exe + sci_lg_gpu.dll ==="
 Write-Host "VS: $vsInstall $vcvarsArgs | ROCm: $RocmPath"
 
 $cmdScript = @"
@@ -38,18 +104,25 @@ call "$vcvars" $vcvarsArgs >nul 2>&1
 if errorlevel 1 exit /b 1
 set "PATH=$rocmBin;%PATH%"
 
-echo [1/3] Compiling build\sci_lg_cpu.dll (Zen 4 AVX-512 + VNNI)...
+echo [0/4] Building static PCRE2 10.44 (JIT + Unicode)...
+$pcreCompileCmds
+
+echo [1/4] Compiling build\sci_lg_cpu.dll (Zen 4 AVX-512 + VNNI + PCRE2-JIT + Fast FSM)...
 "$rocmBin\clang++.exe" -std=c++20 -O3 -DNDEBUG -march=znver4 -mavx512f -mavx512dq -mavx512bw -mavx512vl -mavx512vnni -mfma -shared ^
-  -I"$proj\include" ^
+  -I"$proj\include" -I"$pcreBuild" ^
   "$proj\src\sci_lg_model.cpp" ^
   "$proj\src\sci_lg_kernels.cpp" ^
   "$proj\src\sci_lg_transitions.cpp" ^
+  "$proj\src\sci_lg_tok_common.cpp" ^
+  "$proj\src\sci_lg_tok_pcre2.cpp" ^
+  "$proj\src\sci_lg_tok_fast.cpp" ^
   "$proj\src\sci_lg_engine.cpp" ^
+  "$build\pcre2_8.lib" ^
   -o "$build\sci_lg_cpu.dll" ^
   -Wl,/IMPLIB:"$build\sci_lg_cpu.lib"
 if errorlevel 1 exit /b 1
 
-echo [2/3] Compiling build\sci_lg_bench.exe...
+echo [2/4] Compiling build\sci_lg_bench.exe...
 "$rocmBin\clang++.exe" -std=c++20 -O3 -DNDEBUG -march=znver4 ^
   -I"$proj\include" ^
   "$proj\src\sci_lg_bench.cpp" ^
@@ -57,7 +130,15 @@ echo [2/3] Compiling build\sci_lg_bench.exe...
   -o "$build\sci_lg_bench.exe"
 if errorlevel 1 exit /b 1
 
-echo [3/3] Compiling build\sci_lg_gpu.dll (AMD RX 7900 XTX gfx1100 ROCm)...
+echo [3/4] Compiling build\sci_lg.exe (Zero-Python standalone CLI)...
+"$rocmBin\clang++.exe" -std=c++20 -O3 -DNDEBUG -march=znver4 ^
+  -I"$proj\include" ^
+  "$proj\src\sci_lg_cli.cpp" ^
+  "$build\sci_lg_cpu.lib" ^
+  -o "$build\sci_lg.exe"
+if errorlevel 1 exit /b 1
+
+echo [4/4] Compiling build\sci_lg_gpu.dll (AMD RX 7900 XTX gfx1100 ROCm)...
 "$rocmBin\clang++.exe" -x hip -std=c++17 -O3 -DNDEBUG --offload-arch=gfx1100 --rocm-path="$RocmPath" -shared ^
   -D__HIP_PLATFORM_AMD__ -I"$proj\include" -I"$rocmInc" ^
   "$proj\src\sci_lg_gpu.hip" ^
@@ -74,4 +155,4 @@ cmd.exe /c "`"$batPath`""
 if ($LASTEXITCODE -ne 0) {
     throw "Build failed with exit code $LASTEXITCODE"
 }
-Get-Item "$build\sci_lg_cpu.dll","$build\sci_lg_gpu.dll","$build\sci_lg_bench.exe" | Select-Object Name, Length, LastWriteTime
+Get-Item "$build\sci_lg.exe","$build\sci_lg_cpu.dll","$build\sci_lg_gpu.dll","$build\sci_lg_bench.exe" | Select-Object Name, Length, LastWriteTime

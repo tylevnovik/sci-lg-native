@@ -5,6 +5,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "sci_lg_tokenizer.hpp"
+
 namespace scilg {
 
 struct MappedFile {
@@ -189,6 +191,9 @@ struct ModelData {
     PackedLinearFP32 ner_up_f32;     // (6, 128)
     PackedLinearINT8 ner_up_i8;
     NerMove ner_moves[6];
+
+    // Native tokenizer rules, symbols, BASE_NORMS & Unicode tables
+    TokenizerData tok;
 
     inline int32_t lookup_row(uint64_t orth) const noexcept {
         uint32_t b = static_cast<uint32_t>(orth) & (idx_buckets - 1);

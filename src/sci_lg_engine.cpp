@@ -6,6 +6,7 @@
 #include "sci_lg_gpu.h"
 #include "sci_lg_kernels.hpp"
 #include "sci_lg_model.hpp"
+#include "sci_lg_tokenizer.hpp"
 #include "sci_lg_transitions.hpp"
 
 #include <atomic>
@@ -33,10 +34,12 @@ public:
         if (n_threads < 1) n_threads = 1;
         n_threads_ = n_threads;
         arenas_.reserve(n_threads_);
+        tok_scratch_.reserve(n_threads_);
         for (int32_t t = 0; t < n_threads_; ++t) {
             auto a = std::make_unique<ScratchArena>();
             a->reserve(8 * 1024 * 1024); // 8 MB pre-allocated per worker
             arenas_.push_back(std::move(a));
+            tok_scratch_.push_back(std::make_unique<TokenizerScratch>());
         }
         if (n_threads_ > 1) {
             for (int32_t t = 1; t < n_threads_; ++t) {
@@ -71,6 +74,7 @@ public:
         next_idx_.store(0, std::memory_order_relaxed);
         n_items_ = n_items;
         fn_ = &fn;
+        tok_fn_ = nullptr;
         remaining_.store(n_threads_ - 1, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -86,16 +90,51 @@ public:
         cv_done_.wait(lk, [&]() { return remaining_.load(std::memory_order_acquire) == 0; });
     }
 
+    void parallel_for_tok(int32_t n_items, const std::function<void(int32_t, TokenizerScratch&)>& fn) {
+        if (n_items <= 0) return;
+        if (n_threads_ == 1 || n_items == 1) {
+            for (int32_t i = 0; i < n_items; ++i) fn(i, *tok_scratch_[0]);
+            return;
+        }
+        next_idx_.store(0, std::memory_order_relaxed);
+        n_items_ = n_items;
+        tok_fn_ = &fn;
+        fn_ = nullptr;
+        remaining_.store(n_threads_ - 1, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ++gen_;
+        }
+        cv_start_.notify_all();
+        run_items(0);
+        std::unique_lock<std::mutex> lk(mu_done_);
+        cv_done_.wait(lk, [&]() { return remaining_.load(std::memory_order_acquire) == 0; });
+    }
+
+    void clear_tok_caches() {
+        for (auto& s : tok_scratch_) s->span_cache.clear();
+    }
+
 private:
     void run_items(int32_t tid) {
-        ScratchArena& arena = *arenas_[tid];
-        const auto& fn = *fn_;
         const int32_t total = n_items_;
-        while (true) {
-            int32_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= total) break;
-            arena.reset();
-            fn(idx, arena);
+        if (fn_) {
+            ScratchArena& arena = *arenas_[tid];
+            const auto& fn = *fn_;
+            while (true) {
+                int32_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= total) break;
+                arena.reset();
+                fn(idx, arena);
+            }
+        } else if (tok_fn_) {
+            TokenizerScratch& ts = *tok_scratch_[tid];
+            const auto& fn = *tok_fn_;
+            while (true) {
+                int32_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= total) break;
+                fn(idx, ts);
+            }
         }
     }
 
@@ -118,6 +157,7 @@ private:
 
     int32_t n_threads_ = 1;
     std::vector<std::unique_ptr<ScratchArena>> arenas_;
+    std::vector<std::unique_ptr<TokenizerScratch>> tok_scratch_;
     std::vector<std::thread> workers_;
     std::mutex mu_;
     std::condition_variable cv_start_;
@@ -129,6 +169,7 @@ private:
     std::atomic<int32_t> remaining_{0};
     int32_t n_items_ = 0;
     const std::function<void(int32_t, ScratchArena&)>* fn_ = nullptr;
+    const std::function<void(int32_t, TokenizerScratch&)>* tok_fn_ = nullptr;
 };
 
 // Dynamic GPU DLL loader
@@ -240,9 +281,11 @@ struct SciLgEngine {
     scilg::ModelData model;
     std::unique_ptr<scilg::ThreadPool> pool;
     std::unique_ptr<scilg::GpuBindings> gpu;
+    std::unique_ptr<scilg::Pcre2RegexSet, void(*)(scilg::Pcre2RegexSet*)> pcre2_rx{nullptr, scilg::destroy_pcre2_regex_set};
     // Reusable GPU staging buffers (avoids 1.2 GB std::vector zero-fill per call!)
     scilg::ScratchArena gpu_pcache_buf;
     scilg::ScratchArena gpu_ncache_buf;
+    std::unordered_map<uint64_t, std::string> ar_lemma_map;
     std::string last_error;
 };
 
@@ -262,6 +305,25 @@ SCI_LG_API SciLgEngine* sci_lg_create(
         return nullptr;
     }
     eng->pool = std::make_unique<scilg::ThreadPool>(n_threads > 0 ? n_threads : 8);
+    if (eng->model.tok.loaded) {
+        std::string rerr;
+        auto* rx = scilg::create_pcre2_regex_set(eng->model.tok, rerr);
+        if (rx) {
+            eng->pcre2_rx.reset(rx);
+        } else {
+            eng->last_error = rerr;
+        }
+    }
+    for (const auto& r : eng->model.ar_rules_1_all) {
+        if (r.has_lemma && r.out_lemma_sid >= 0 && size_t(r.out_lemma_sid) < eng->model.lemma_strings.size()) {
+            eng->ar_lemma_map[r.out_lemma_hash] = eng->model.lemma_strings[r.out_lemma_sid];
+        }
+    }
+    for (const auto& r : eng->model.ar_rules_2) {
+        if (r.has_lemma && r.out_lemma_sid >= 0 && size_t(r.out_lemma_sid) < eng->model.lemma_strings.size()) {
+            eng->ar_lemma_map[r.out_lemma_hash] = eng->model.lemma_strings[r.out_lemma_sid];
+        }
+    }
     if (enable_gpu) {
         auto g = std::make_unique<scilg::GpuBindings>();
         std::string gerr;
@@ -280,6 +342,208 @@ SCI_LG_API void sci_lg_destroy(SciLgEngine* engine) {
 
 SCI_LG_API int32_t sci_lg_has_gpu(const SciLgEngine* engine) {
     return (engine && engine->gpu && engine->gpu->ctx) ? 1 : 0;
+}
+
+SCI_LG_API int32_t sci_lg_has_tokenizer(const SciLgEngine* engine) {
+    return (engine && engine->model.tok.loaded) ? 1 : 0;
+}
+
+SCI_LG_API int32_t sci_lg_tokenize_batch(
+    SciLgEngine*       engine,
+    int32_t            tok_mode,
+    int32_t            use_cache,
+    int32_t            n_docs,
+    const char* const* texts,
+    const uint32_t*    text_lens,
+    uint32_t*          out_doc_offsets,
+    SciLgTokenSpan*    out_tokens,
+    int32_t            token_cap,
+    int32_t*           out_total_tokens
+) {
+    if (!engine || !engine->model.tok.loaded || n_docs < 0) return -1;
+    if (!use_cache) engine->pool->clear_tok_caches();
+    if (n_docs == 0) {
+        if (out_doc_offsets) out_doc_offsets[0] = 0;
+        if (out_total_tokens) *out_total_tokens = 0;
+        return 0;
+    }
+    std::vector<std::vector<scilg::TokenizedToken>> per_doc(n_docs);
+    engine->pool->parallel_for_tok(n_docs, [&](int32_t d, scilg::TokenizerScratch& ts) {
+        const char* s = texts[d] ? texts[d] : "";
+        size_t l = text_lens ? text_lens[d] : std::strlen(s);
+        scilg::tokenize_doc_native(engine->model, engine->pcre2_rx.get(),
+                                   tok_mode, use_cache != 0, s, l, ts, per_doc[d]);
+    });
+    uint32_t cur = 0;
+    if (out_doc_offsets) out_doc_offsets[0] = 0;
+    for (int32_t d = 0; d < n_docs; ++d) {
+        cur += static_cast<uint32_t>(per_doc[d].size());
+        if (out_doc_offsets) out_doc_offsets[d + 1] = cur;
+    }
+    if (out_total_tokens) *out_total_tokens = static_cast<int32_t>(cur);
+    if (out_tokens) {
+        if (static_cast<int32_t>(cur) > token_cap) return -2;
+        uint32_t off = 0;
+        for (int32_t d = 0; d < n_docs; ++d) {
+            for (const auto& t : per_doc[d]) {
+                out_tokens[off++] = SciLgTokenSpan{
+                    t.byte_start, t.byte_end,
+                    t.orth_h, t.norm_h, t.prefix_h, t.suffix_h, t.shape_h, t.lower_h,
+                    t.spacy, t.is_space, t.row_id
+                };
+            }
+        }
+    }
+    return 0;
+}
+
+SCI_LG_API int32_t sci_lg_run_texts(
+    SciLgEngine*       engine,
+    int32_t            tok_mode,
+    int32_t            use_cache,
+    int32_t            backend,
+    int32_t            pipeline,
+    int32_t            n_docs,
+    const char* const* texts,
+    const uint32_t*    text_lens,
+    SciLgTextResult*   out_res
+) {
+    if (!engine || !out_res || !engine->model.tok.loaded || n_docs < 0) return -1;
+    std::memset(out_res, 0, sizeof(*out_res));
+    out_res->n_docs = n_docs;
+    if (n_docs == 0) {
+        out_res->doc_offsets = new uint32_t[1]{0};
+        return 0;
+    }
+    if (tok_mode == SCI_LG_TOK_PCRE2 && !engine->pcre2_rx) {
+        engine->last_error = "PCRE2 regex set not compiled";
+        return -3;
+    }
+    if (!use_cache) engine->pool->clear_tok_caches();
+
+    const double t0 = scilg::now_ms();
+    std::vector<std::vector<scilg::TokenizedToken>> per_doc(n_docs);
+    engine->pool->parallel_for_tok(n_docs, [&](int32_t d, scilg::TokenizerScratch& ts) {
+        const char* s = texts[d] ? texts[d] : "";
+        size_t l = text_lens ? text_lens[d] : std::strlen(s);
+        scilg::tokenize_doc_native(engine->model, engine->pcre2_rx.get(),
+                                   tok_mode, use_cache != 0, s, l, ts, per_doc[d]);
+    });
+
+    uint32_t* doc_offsets = new uint32_t[size_t(n_docs) + 1];
+    doc_offsets[0] = 0;
+    uint32_t total = 0;
+    for (int32_t d = 0; d < n_docs; ++d) {
+        total += static_cast<uint32_t>(per_doc[d].size());
+        doc_offsets[d + 1] = total;
+    }
+
+    out_res->total_tokens = static_cast<int32_t>(total);
+    out_res->doc_offsets  = doc_offsets;
+    out_res->byte_starts  = new uint32_t[total ? total : 1]();
+    out_res->byte_ends    = new uint32_t[total ? total : 1]();
+    out_res->feats        = new uint64_t[total ? size_t(total) * 6 : 6]();
+    out_res->orths        = new uint64_t[total ? total : 1]();
+    out_res->lowers       = new uint64_t[total ? total : 1]();
+    out_res->row_ids      = new int32_t[total ? total : 1]();
+    out_res->is_space     = new uint8_t[total ? total : 1]();
+    out_res->tag_ids      = new int32_t[total ? total : 1]();
+    out_res->pos_ids      = new int32_t[total ? total : 1]();
+    out_res->morph_ids    = new int32_t[total ? total : 1]();
+    out_res->heads        = new int32_t[total ? total : 1]();
+    out_res->dep_ids      = new int32_t[total ? total : 1]();
+    out_res->sent_starts  = new int8_t[total ? total : 1]();
+    out_res->ent_iob      = new uint8_t[total ? total : 1]();
+    out_res->lemma_hashes = new uint64_t[total ? total : 1]();
+
+    uint32_t k = 0;
+    for (int32_t d = 0; d < n_docs; ++d) {
+        for (const auto& t : per_doc[d]) {
+            out_res->byte_starts[k] = t.byte_start;
+            out_res->byte_ends[k]   = t.byte_end;
+            out_res->orths[k]       = t.orth_h;
+            out_res->lowers[k]      = t.lower_h;
+            out_res->row_ids[k]     = t.row_id;
+            out_res->is_space[k]    = t.is_space;
+            uint64_t* f = out_res->feats + size_t(k) * 6;
+            f[0] = t.norm_h;
+            f[1] = t.prefix_h;
+            f[2] = t.suffix_h;
+            f[3] = t.shape_h;
+            f[4] = t.spacy;
+            f[5] = t.is_space;
+            ++k;
+        }
+    }
+    const double t_tok = scilg::now_ms();
+    out_res->tok_ms = t_tok - t0;
+
+    if (total > 0) {
+        SciLgBatchInput bi{};
+        bi.n_docs       = n_docs;
+        bi.total_tokens = static_cast<int32_t>(total);
+        bi.doc_offsets  = out_res->doc_offsets;
+        bi.feats        = out_res->feats;
+        bi.orths        = out_res->orths;
+        bi.lowers       = out_res->lowers;
+        bi.row_ids      = out_res->row_ids;
+        bi.is_space     = out_res->is_space;
+
+        SciLgBatchOutput bo{};
+        bo.tag_ids      = out_res->tag_ids;
+        bo.pos_ids      = out_res->pos_ids;
+        bo.morph_ids    = out_res->morph_ids;
+        bo.heads        = out_res->heads;
+        bo.dep_ids      = out_res->dep_ids;
+        bo.sent_starts  = out_res->sent_starts;
+        bo.ent_iob      = out_res->ent_iob;
+        bo.lemma_hashes = out_res->lemma_hashes;
+
+        int32_t rc = sci_lg_run_batch(engine, backend, pipeline, &bi, &bo, &out_res->infer_timings);
+        if (rc != 0) {
+            sci_lg_free_text_result(out_res);
+            return rc;
+        }
+    }
+    out_res->infer_ms = scilg::now_ms() - t_tok;
+    return 0;
+}
+
+SCI_LG_API void sci_lg_free_text_result(SciLgTextResult* res) {
+    if (!res) return;
+    delete[] res->doc_offsets;
+    delete[] res->byte_starts;
+    delete[] res->byte_ends;
+    delete[] res->feats;
+    delete[] res->orths;
+    delete[] res->lowers;
+    delete[] res->row_ids;
+    delete[] res->is_space;
+    delete[] res->tag_ids;
+    delete[] res->pos_ids;
+    delete[] res->morph_ids;
+    delete[] res->heads;
+    delete[] res->dep_ids;
+    delete[] res->sent_starts;
+    delete[] res->ent_iob;
+    delete[] res->lemma_hashes;
+    std::memset(res, 0, sizeof(*res));
+}
+
+SCI_LG_API const char* sci_lg_get_label(const SciLgEngine* engine, int32_t kind, uint64_t id_or_hash) {
+    if (!engine) return "";
+    const auto& m = engine->model;
+    switch (kind) {
+        case 0: return (id_or_hash < m.tag_labels.size()) ? m.tag_labels[id_or_hash].c_str() : "";
+        case 1: return (id_or_hash < m.pos_labels.size()) ? m.pos_labels[id_or_hash].c_str() : "";
+        case 2: return (id_or_hash < m.morph_labels.size()) ? m.morph_labels[id_or_hash].c_str() : "";
+        case 3: return (id_or_hash < m.dep_labels.size()) ? m.dep_labels[id_or_hash].c_str() : "";
+        case 4: {
+            auto it = engine->ar_lemma_map.find(id_or_hash);
+            return (it != engine->ar_lemma_map.end()) ? it->second.c_str() : "";
+        }
+        default: return "";
+    }
 }
 
 SCI_LG_API const char* sci_lg_last_error(const SciLgEngine* engine) {

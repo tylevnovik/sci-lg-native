@@ -99,6 +99,84 @@ SCI_LG_API int32_t sci_lg_lemmatize_token(
     int32_t      out_cap
 );
 
+// Tokenizer backends (zero-Python native)
+enum SciLgTokenizerMode {
+    SCI_LG_TOK_PCRE2 = 0,  // Route A: PCRE2-JIT exact scispaCy regexes
+    SCI_LG_TOK_FAST  = 1,  // Route B: Zero-regex pure C++20 scientific FSM
+};
+
+typedef struct SciLgTokenSpan {
+    uint32_t byte_start;
+    uint32_t byte_end;
+    uint64_t orth_h;
+    uint64_t norm_h;
+    uint64_t prefix_h;
+    uint64_t suffix_h;
+    uint64_t shape_h;
+    uint64_t lower_h;
+    uint8_t  spacy;
+    uint8_t  is_space;
+    int32_t  row_id;
+} SciLgTokenSpan;
+
+typedef struct SciLgTextResult {
+    int32_t        n_docs;
+    int32_t        total_tokens;
+    uint32_t*      doc_offsets;   // [n_docs + 1]
+    uint32_t*      byte_starts;   // [total_tokens]
+    uint32_t*      byte_ends;     // [total_tokens]
+    uint64_t*      feats;         // [total_tokens * 6]: NORM,PREFIX,SUFFIX,SHAPE,SPACY,IS_SPACE
+    uint64_t*      orths;         // [total_tokens]
+    uint64_t*      lowers;        // [total_tokens]
+    int32_t*       row_ids;       // [total_tokens]
+    uint8_t*       is_space;      // [total_tokens]
+    int32_t*       tag_ids;       // [total_tokens]
+    int32_t*       pos_ids;       // [total_tokens]
+    int32_t*       morph_ids;     // [total_tokens]
+    int32_t*       heads;         // [total_tokens]
+    int32_t*       dep_ids;       // [total_tokens]
+    int8_t*        sent_starts;   // [total_tokens]
+    uint8_t*       ent_iob;       // [total_tokens]
+    uint64_t*      lemma_hashes;  // [total_tokens]
+    double         tok_ms;
+    double         infer_ms;
+    SciLgTimings   infer_timings;
+} SciLgTextResult;
+
+SCI_LG_API int32_t sci_lg_has_tokenizer(const SciLgEngine* engine);
+
+SCI_LG_API int32_t sci_lg_tokenize_batch(
+    SciLgEngine*     engine,
+    int32_t          tok_mode,
+    int32_t          use_cache,
+    int32_t          n_docs,
+    const char* const* texts,
+    const uint32_t*  text_lens,
+    uint32_t*        out_doc_offsets, // [n_docs + 1]
+    SciLgTokenSpan*  out_tokens,      // if nullptr, only computes counts/offsets if needed
+    int32_t          token_cap,
+    int32_t*         out_total_tokens
+);
+
+// End-to-end zero-Python pipeline: raw UTF-8 texts -> native tokenize -> CPU/GPU inference.
+// Caller must free via sci_lg_free_text_result().
+SCI_LG_API int32_t sci_lg_run_texts(
+    SciLgEngine*       engine,
+    int32_t            tok_mode,
+    int32_t            use_cache,
+    int32_t            backend,
+    int32_t            pipeline,
+    int32_t            n_docs,
+    const char* const* texts,
+    const uint32_t*    text_lens,
+    SciLgTextResult*   out_res
+);
+
+SCI_LG_API void sci_lg_free_text_result(SciLgTextResult* res);
+
+// Label lookup: kind 0=TAG, 1=POS, 2=MORPH, 3=DEP, 4=AR lemma hash lookup
+SCI_LG_API const char* sci_lg_get_label(const SciLgEngine* engine, int32_t kind, uint64_t id_or_hash);
+
 SCI_LG_API const char* sci_lg_last_error(const SciLgEngine* engine);
 
 #ifdef __cplusplus

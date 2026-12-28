@@ -33,24 +33,28 @@ python tools\export_model.py --model-dir $modelDir
   # 产出：build\sci_lg_cpu.dll、build\sci_lg_gpu.dll、build\sci_lg_bench.exe
   ```
 
-### 2. 命令行直接试用
+### 2. 零 Python 独立原生 CLI：`sci_lg.exe`（推荐）
+
+已内置**两套** 100% 原生 C++ 分词器（无需安装 Python 或 spaCy），可通过 `--tokenizer` 自由切换：
+- `pcre2`（**路线 A，默认**）：静态编入 **PCRE2 10.44（JIT + Unicode）**，完整执行 scispaCy 官方 3 条正则（含前瞻/后瞻）+ 1,367 例外表。
+- `fast`（**路线 B**）：**零正则纯 C++20 手写科研分词状态机**，冷态未见词比 `pcre2` 快 **~1.9×**。
 
 ```powershell
-# 完整管线（CPU FP32，与官方 spaCy 3.7.5 100.00% 一致）
-python python\sci_lg_native.py `
-  --model-dir $modelDir `
-  --backend cpu_fp32 `
-  --pipe full `
-  --text "Aspirin inhibits platelet aggregation."
+# 完整管线（表格输出；自动探测 data\sci_lg_native.bin 与 data\sci_lg_key2row.idx）
+.\build\sci_lg.exe --tokenizer pcre2 --backend cpu_fp32 --pipe full --text "Aspirin inhibits platelet aggregation."
 
-# 仅抽实体（RX 7900 XTX GPU 极速路径；无 GPU 可改为 --backend cpu_int8）
-python python\sci_lg_native.py `
-  --model-dir $modelDir `
-  --backend gpu_fp32 `
-  --pipe ner_only `
-  --json `
-  --text "EGFR mutations drive resistance in lung cancer."
+# 管道流式输入 + 路线 B 快速分词 + RX 7900 XTX GPU 极速 NER（JSON 输出）
+"EGFR mutations drive resistance in lung cancer." | `
+  .\build\sci_lg.exe --stdin --tokenizer fast --backend gpu_fp32 --pipe ner_only --format json
+
+# 按行处理大文件，仅输出 tab 分隔实体
+.\build\sci_lg.exe --file abstracts.txt --tokenizer fast --backend cpu_int8 --pipe ner_only --threads 16 --format ents
+
+# 内置路线 A vs 路线 B 纯分词与端到端速度对比基准
+.\build\sci_lg.exe --bench-texts data\bench_texts.json --threads 16 --reps 5
 ```
+
+> 若使用 Python 封装：同样可用 `python python\sci_lg_native.py --model-dir $modelDir --backend cpu_fp32 --pipe full --text "Aspirin inhibits platelet aggregation."`
 
 ### 3. Python 集成示例
 
@@ -270,7 +274,23 @@ flowchart LR
 | `GPU_FP32` | 265.9 ms (273,297 tok/s) | **96.8 ms (750,567 tok/s)** | **85% 耗时在 Python 分词（81.9 ms vs GPU 14.9 ms）** |
 | `GPU_FP16` | 252.5 ms (287,810 tok/s) | 110.5 ms (657,988 tok/s) | 分词已成绝对瓶颈 |
 
-### 5.4 三个关键硬件洞察
+### 5.4 双原生分词器对比：路线 A (`pcre2`) vs 路线 B (`fast`)
+
+在 **254 篇校验语料（7,894 tokens / 3,704 独立词形）** 上的精确度与 **2,048 篇基准语料（72,677 tokens）** 上的纯分词速度实测：
+
+| 分词器 | 精确切词文档 | 8 维特征哈希完全一致 | 原始文本 NER-F1 | TAG 一致 | 1T 冷态 / 热态 | 8T 冷态 / 热态 | 16T 冷态 / 热态 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Python spaCy（基线 1T） | — | — | — | — | 75.31 ms (965k/s) | — | — |
+| **路线 A `pcre2` (PCRE2-JIT)** | **254/254 (100.00%)** | **254/254 (100.00%)** | **100.00%** | **100.00%** | 77.62 / 5.26 ms (**0.94M / 13.82M tok/s**) | 11.20 / 1.67 ms (**6.49M / 43.59M tok/s**) | 8.37 / 1.37 ms (**8.69M / 52.92M tok/s**) |
+| **路线 B `fast` (纯 C++ FSM)** | **254/254 (100.00%)** | **254/254 (100.00%)** | **100.00%** | **100.00%** | **40.37** / 5.32 ms (**1.80M / 13.67M tok/s**) | **6.50 / 1.57 ms (11.18M / 46.30M tok/s)** | **4.34 / 1.21 ms (16.73M / 59.95M tok/s)** |
+
+- **结论**：**两套原生分词器在全部 254 篇边界与科研语料上均达到 100.00% 完全一致**；在**未见词冷态**下，**路线 B (`fast`) 比路线 A (`pcre2`) 快 1.72×~1.92×**（16T 冷态达 **1,673 万 tok/s**，是 Python spaCy 1T 分词的 **17.3×**）；热态缓存下两者均突破 **5,200万–6,000万 tok/s**。
+- **零 Python 原生端到端（`sci_lg.exe`，原始 UTF-8 文本 → 最终标注，72,677 tokens）**：
+  - `16T fast + GPU_FP32 NER_ONLY`：**11.53 ms → `6,300,673 tok/s`（630 万 tok/s，比 Python 端到端快 8.4×，比官方 spaCy `NER bs=32` 快 `168.2×`）**。
+  - `16T pcre2 + CPU_INT8_ALL FULL`：**95.58 ms → `760,417 tok/s`（76.0 万 tok/s，比官方 spaCy `FULL bs=32` 快 `55.7×`）**。
+  - 提示：遇到仓库未覆盖的极端生僻 Unicode 正则边界时，优先用默认 `pcre2`（PCRE2 精确执行官方原正则）；追求冷态极致速度选 `fast`。
+
+### 5.5 三个关键硬件洞察
 
 1. **为什么 `GPU_FP32 FULL` 输给了 `CPU_INT8_ALL 16T`？**
    `GPU_FP32 FULL` 的稠密 GPU 计算其实只要 **24.3 ms（3.0M tok/s）**，但把 `parser_cache + ner_cache`（`72,677 × 4,224 × 4 B ≈ 1.23 GB`）通过 PCIe 传回 CPU 花掉了 **90.9 ms（占总时间 60%！）**。下一步若把 `ArcEager` 状态机也搬上 GPU（类似 `kern_biluo_decode`），`GPU_FP32 FULL` 有望从 481k tok/s 直接跃升到 **~2.5M–3M tok/s**。

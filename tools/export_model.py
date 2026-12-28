@@ -10,12 +10,16 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import struct
 import sys
 from typing import Any
 
 import numpy as np
 import spacy
+import spacy.lang.char_classes as cc
+import spacy.lang.norm_exceptions as ne
+import spacy.symbols as syms
 import srsly
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -101,6 +105,143 @@ def build_key2row_idx(source: pathlib.Path, target: pathlib.Path) -> None:
         offsets.tofile(f)
         keys[order].tofile(f)
         rows[order].tofile(f)
+
+
+def _py_regex_to_pcre2(rx: str) -> str:
+    """Convert Python \\uXXXX and \\UXXXXXXXX escapes to PCRE2 \\x{XXXX} syntax."""
+    rx = re.sub(r"\\U([0-9A-Fa-f]{8})", lambda m: f"\\x{{{m.group(1).lstrip('0') or '0'}}}", rx)
+    rx = re.sub(r"\\u([0-9A-Fa-f]{4})", lambda m: f"\\x{{{m.group(1).lstrip('0') or '0'}}}", rx)
+    return rx
+
+
+def _parse_char_class_ranges(cls_str: str) -> list[list[int]]:
+    """Decode a Python regex char-class body (without outer []) into sorted merged [lo, hi] ranges."""
+    s = re.sub(r"\\U([0-9A-Fa-f]{8})", lambda m: chr(int(m.group(1), 16)), cls_str)
+    s = re.sub(r"\\u([0-9A-Fa-f]{4})", lambda m: chr(int(m.group(1), 16)), s)
+    ranges: list[list[int]] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "\\" and i + 1 < n:
+            c1 = ord(s[i + 1]); i += 2
+        else:
+            c1 = ord(s[i]); i += 1
+        if i + 1 < n and s[i] == "-" and s[i + 1] != "]":
+            i += 1
+            if s[i] == "\\" and i + 1 < n:
+                c2 = ord(s[i + 1]); i += 2
+            else:
+                c2 = ord(s[i]); i += 1
+            ranges.append([min(c1, c2), max(c1, c2)])
+        else:
+            ranges.append([c1, c1])
+    ranges.sort()
+    merged: list[list[int]] = []
+    for lo, hi in ranges:
+        if merged and lo <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], hi)
+        else:
+            merged.append([lo, hi])
+    return merged
+
+
+def _build_unicode_ranges(pred) -> list[list[int]]:
+    ranges: list[list[int]] = []
+    in_r = False
+    start = 0
+    for cp in range(0x110000):
+        # Skip surrogates
+        if 0xD800 <= cp <= 0xDFFF:
+            if in_r:
+                ranges.append([start, cp - 1])
+                in_r = False
+            continue
+        ok = pred(chr(cp))
+        if ok and not in_r:
+            start = cp; in_r = True
+        elif not ok and in_r:
+            ranges.append([start, cp - 1]); in_r = False
+    if in_r:
+        ranges.append([start, 0x10FFFF])
+    return ranges
+
+
+def _export_tokenizer_and_unicode(model_root: pathlib.Path, vocab) -> tuple[dict, dict, dict, dict]:
+    tok_raw = srsly.read_msgpack(model_root / "tokenizer")
+    prefix_p2 = _py_regex_to_pcre2(tok_raw["prefix_search"])
+    suffix_p2 = _py_regex_to_pcre2(tok_raw["suffix_search"])
+    infix_p2 = _py_regex_to_pcre2(tok_raw["infix_finditer"])
+
+    # Clean the known spaCy quirk in suffix_search where '(?:...|...|)' is concatenated inside [...]
+    # Wait: keep exact Python behavior first; we also emit cleaned suffix_pcre2 if needed during verification.
+    exceptions_out: dict[str, list[dict[str, str]]] = {}
+    for k, parts in tok_raw["exceptions"].items():
+        if not isinstance(k, str):
+            continue
+        items = []
+        for d in parts:
+            orth = d.get(65, d.get("ORTH", ""))
+            norm = d.get(67, d.get("NORM", ""))
+            entry = {"orth": str(orth)}
+            if norm != "":
+                entry["norm"] = str(norm)
+            items.append(entry)
+        exceptions_out[k] = items
+
+    # Currency & units as plain unescaped strings (longest first for greedy matching)
+    currencies = sorted({s.replace("\\$", "$") for s in cc.LIST_CURRENCY if s}, key=lambda x: (-len(x), x))
+    # Fix missing '|' between Russian тб and Arabic كم in spaCy's UNITS string
+    units_raw = cc.UNITS.replace("тбكم", "тб|كم")
+    units = sorted({u for u in units_raw.split("|") if u}, key=lambda x: (-len(x), x))
+    icon_ranges = _parse_char_class_ranges(cc.CONCAT_ICONS)
+    alpha_lower_ranges = _parse_char_class_ranges(cc.ALPHA_LOWER)
+    alpha_upper_ranges = _parse_char_class_ranges(cc.ALPHA_UPPER)
+    alpha_ranges_cc = _parse_char_class_ranges(cc.ALPHA)
+    quote_cps = sorted({ord(q.replace("\\'", "'")) for q in cc.LIST_QUOTES if q} | {ord("’")})
+
+    tok_meta = {
+        "prefix_pcre2": prefix_p2,
+        "suffix_pcre2": suffix_p2,
+        "infix_pcre2": infix_p2,
+        "exceptions": exceptions_out,
+        "currencies": currencies,
+        "units": units,
+        "icon_ranges": icon_ranges,
+        "cc_alpha_lower_ranges": alpha_lower_ranges,
+        "cc_alpha_upper_ranges": alpha_upper_ranges,
+        "cc_alpha_ranges": alpha_ranges_cc,
+        "quote_cps": quote_cps,
+    }
+
+    symbols_by_str = {str(k): str(int(v)) for k, v in syms.IDS.items()}
+    base_norms = {str(k): str(v) for k, v in ne.BASE_NORMS.items()}
+
+    # Compact Python-compatible Unicode tables for word_shape, is_space, lower()
+    # Cover BMP + supplementary planes in one pass
+    alpha_r = _build_unicode_ranges(str.isalpha)
+    upper_r = _build_unicode_ranges(str.isupper)
+    lower_r = _build_unicode_ranges(str.islower)
+    digit_r = _build_unicode_ranges(str.isdigit)
+    space_r = _build_unicode_ranges(str.isspace)
+    # Single-codepoint lowercase mapping (fast table for BMP & supplementary)
+    upper_to_lower: list[list[int]] = []
+    for cp in range(0x110000):
+        if 0xD800 <= cp <= 0xDFFF:
+            continue
+        ch = chr(cp)
+        lo = ch.lower()
+        if lo != ch and len(lo) == 1:
+            upper_to_lower.append([cp, ord(lo)])
+
+    uni_meta = {
+        "alpha_ranges": alpha_r,
+        "upper_ranges": upper_r,
+        "lower_ranges": lower_r,
+        "digit_ranges": digit_r,
+        "space_ranges": space_r,
+        "upper_to_lower": upper_to_lower,
+    }
+    return tok_meta, symbols_by_str, base_norms, uni_meta
 
 
 def export_model(model_root: pathlib.Path, out_path: pathlib.Path, idx_path: pathlib.Path) -> None:
@@ -589,6 +730,13 @@ def export_model(model_root: pathlib.Path, out_path: pathlib.Path, idx_path: pat
     put_tensor("ner.pre_pad", n_precomp[2])
     put_tensor("ner.up_w", n_upper[0])
     put_tensor("ner.up_b", n_upper[1])
+
+    # Export tokenizer rules, symbols, BASE_NORMS & Unicode tables for zero-Python native CLIs
+    tok_meta, symbols_by_str, base_norms, uni_meta = _export_tokenizer_and_unicode(model_root, vocab)
+    manifest["tokenizer"] = tok_meta
+    manifest["symbols_by_str"] = symbols_by_str
+    manifest["base_norms"] = base_norms
+    manifest["unicode_tables"] = uni_meta
 
     # Write final binary:
     # [8B MAGIC][8B json_len][8B blob_offset][8B blob_len][32B reserved]
