@@ -334,20 +334,65 @@ bool ModelData::load(const char* model_bin_path, const char* vectors_path, const
         return blob + off;
     };
 
-    // Map vectors
-    std::string vpath = (vectors_path && *vectors_path)
-        ? std::string(vectors_path)
-        : resolve_sibling_path(model_bin_path, root.at("vectors_path").s);
+    // Map vectors (auto-detect SCIVPI8 pre-projected INT8 vs raw FP32 .npy)
+    std::string vpath;
+    if (vectors_path && *vectors_path) {
+        vpath = vectors_path;
+    } else {
+        vpath = resolve_sibling_path(model_bin_path, root.at("vectors_path").s);
+        if (!file_exists_utf8(vpath)) {
+            std::string c1 = resolve_sibling_path(model_bin_path, "sci_lg_vectors_proj_i8.bin");
+            std::string c2 = resolve_sibling_path(model_bin_path, "sci_lg_vectors.bin");
+            if (file_exists_utf8(c1)) vpath = c1;
+            else if (file_exists_utf8(c2)) vpath = c2;
+        }
+    }
     vectors_data_offset = static_cast<size_t>(root.at("vectors_data_offset").as_i64());
     vectors_rows = static_cast<int32_t>(root.at("vectors_rows").as_i64());
     vectors_cols = static_cast<int32_t>(root.at("vectors_cols").as_i64());
     if (!vectors_file.open_readonly(vpath.c_str(), err)) return false;
-    size_t expected_vbytes = vectors_data_offset + size_t(vectors_rows) * size_t(vectors_cols) * sizeof(float);
-    if (vectors_file.size < expected_vbytes) {
-        err = "Vectors file too small";
-        return false;
+
+    if (vectors_file.size >= 64 && std::memcmp(vectors_file.data, "SCIVPI8\0", 8) == 0) {
+        uint32_t ver = 0, rows = 0, dim = 0, flags = 0;
+        uint64_t main_q_off = 0, main_s_off = 0, ner_q_off = 0, ner_s_off = 0;
+        std::memcpy(&ver,        vectors_file.data + 8,  4);
+        std::memcpy(&rows,       vectors_file.data + 12, 4);
+        std::memcpy(&dim,        vectors_file.data + 16, 4);
+        std::memcpy(&flags,      vectors_file.data + 20, 4);
+        std::memcpy(&main_q_off, vectors_file.data + 24, 8);
+        std::memcpy(&main_s_off, vectors_file.data + 32, 8);
+        std::memcpy(&ner_q_off,  vectors_file.data + 40, 8);
+        std::memcpy(&ner_s_off,  vectors_file.data + 48, 8);
+        if (ver != 1 || dim != 96 || (flags & 3u) != 3u) {
+            err = "Invalid SCIVPI8 pre-projected vectors header";
+            return false;
+        }
+        size_t q_bytes = size_t(rows) * 96;
+        size_t s_bytes = size_t(rows) * sizeof(float);
+        if (main_q_off + q_bytes > vectors_file.size ||
+            main_s_off + s_bytes > vectors_file.size ||
+            ner_q_off  + q_bytes > vectors_file.size ||
+            ner_s_off  + s_bytes > vectors_file.size) {
+            err = "SCIVPI8 vectors file truncated";
+            return false;
+        }
+        vectors_proj_i8 = true;
+        vectors         = nullptr;
+        vectors_rows    = static_cast<int32_t>(rows);
+        vectors_cols    = 96;
+        vectors_main_q  = reinterpret_cast<const int8_t*>(vectors_file.data + main_q_off);
+        vectors_main_s  = reinterpret_cast<const float*>(vectors_file.data + main_s_off);
+        vectors_ner_q   = reinterpret_cast<const int8_t*>(vectors_file.data + ner_q_off);
+        vectors_ner_s   = reinterpret_cast<const float*>(vectors_file.data + ner_s_off);
+    } else {
+        size_t expected_vbytes = vectors_data_offset + size_t(vectors_rows) * size_t(vectors_cols) * sizeof(float);
+        if (vectors_file.size < expected_vbytes) {
+            err = "Vectors file too small";
+            return false;
+        }
+        vectors_proj_i8 = false;
+        vectors = reinterpret_cast<const float*>(vectors_file.data + vectors_data_offset);
     }
-    vectors = reinterpret_cast<const float*>(vectors_file.data + vectors_data_offset);
 
     // Map compact hash index
     std::string ipath = (idx_path && *idx_path)
@@ -489,6 +534,12 @@ bool ModelData::load(const char* model_bin_path, const char* vectors_path, const
 
     load_t2v("t2v", "t2v_emb_meta", 672, t2v_main);
     load_t2v("ner_t2v", "ner_t2v_emb_meta", 480, t2v_ner);
+    if (vectors_proj_i8) {
+        t2v_main.static_proj_q = vectors_main_q;
+        t2v_main.static_proj_s = vectors_main_s;
+        t2v_ner.static_proj_q  = vectors_ner_q;
+        t2v_ner.static_proj_s  = vectors_ner_s;
+    }
 
     // Tagger
     pack_linear_fp32(tagger_f32, get_f32("tagger.w"), get_f32("tagger.b"), 49, 96);

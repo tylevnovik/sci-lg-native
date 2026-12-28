@@ -245,11 +245,77 @@ def _export_tokenizer_and_unicode(model_root: pathlib.Path, vocab) -> tuple[dict
     return tok_meta, symbols_by_str, base_norms, uni_meta
 
 
+def build_proj_i8_vectors(
+    vectors_path: pathlib.Path,
+    w_main: np.ndarray,
+    w_ner: np.ndarray,
+    out_path: pathlib.Path,
+    chunk_rows: int = 50_000,
+) -> None:
+    """Pre-project 600k x 200 FP32 static vectors through main/ner static_w (96x200)
+    and quantize each 96-dim row symmetrically to INT8 + FP32 scale.
+
+    Output binary layout (120,000,064 B for 600k rows):
+      [0..7]   b"SCIVPI8\\x00"
+      [8..23]  <IIII: version=1, rows, dim=96, flags=3
+      [24..55] <QQQQ: main_q_off, main_s_off, ner_q_off, ner_s_off
+      [56..63] 8B reserved (0)
+      data: main_q(rows*96 int8), main_s(rows f32), ner_q(rows*96 int8), ner_s(rows f32)
+    """
+    raw = vectors_path.read_bytes()
+    hdr_len = int.from_bytes(raw[8:10], "little")
+    data_off = 10 + hdr_len
+    rows = 600_000
+    dim = 96
+    vec = np.frombuffer(raw, dtype="<f4", count=rows * 200, offset=data_off).reshape(rows, 200)
+
+    w_main_t = np.ascontiguousarray(w_main.T, dtype=np.float32)  # (200, 96)
+    w_ner_t = np.ascontiguousarray(w_ner.T, dtype=np.float32)    # (200, 96)
+
+    main_q = np.empty((rows, dim), dtype=np.int8)
+    main_s = np.empty(rows, dtype="<f4")
+    ner_q = np.empty((rows, dim), dtype=np.int8)
+    ner_s = np.empty(rows, dtype="<f4")
+
+    for s in range(0, rows, chunk_rows):
+        e = min(rows, s + chunk_rows)
+        vc = vec[s:e]
+
+        pm = vc @ w_main_t
+        sm = np.maximum(np.max(np.abs(pm), axis=1) / 127.0, 1e-12).astype("<f4")
+        main_q[s:e] = np.clip(np.rint(pm / sm[:, None]), -127, 127).astype(np.int8)
+        main_s[s:e] = sm
+
+        pn = vc @ w_ner_t
+        sn = np.maximum(np.max(np.abs(pn), axis=1) / 127.0, 1e-12).astype("<f4")
+        ner_q[s:e] = np.clip(np.rint(pn / sn[:, None]), -127, 127).astype(np.int8)
+        ner_s[s:e] = sn
+
+    main_q_off = 64
+    main_s_off = main_q_off + rows * dim
+    ner_q_off = main_s_off + rows * 4
+    ner_s_off = ner_q_off + rows * dim
+
+    header = bytearray(64)
+    header[0:8] = b"SCIVPI8\x00"
+    struct.pack_into("<IIII", header, 8, 1, rows, dim, 3)
+    struct.pack_into("<QQQQ", header, 24, main_q_off, main_s_off, ner_q_off, ner_s_off)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("wb") as f:
+        f.write(header)
+        f.write(main_q.tobytes())
+        f.write(main_s.tobytes())
+        f.write(ner_q.tobytes())
+        f.write(ner_s.tobytes())
+
+
 def export_model(
     model_root: pathlib.Path,
     out_path: pathlib.Path,
     idx_path: pathlib.Path,
     vectors_out: pathlib.Path,
+    vectors_proj_i8_out: pathlib.Path | None = None,
 ) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     idx_path.parent.mkdir(parents=True, exist_ok=True)
@@ -773,6 +839,9 @@ def export_model(
     )
     print(f"Index:   {idx_path} ({idx_path.stat().st_size / 1e6:.2f} MB)")
     print(f"Vectors: {vectors_out} ({vectors_out.stat().st_size / 1e6:.2f} MB)")
+    if vectors_proj_i8_out is not None:
+        build_proj_i8_vectors(vectors_out, t2v_main["static_w"], t2v_ner["static_w"], vectors_proj_i8_out)
+        print(f"Vectors (proj INT8): {vectors_proj_i8_out} ({vectors_proj_i8_out.stat().st_size:,} B)")
 
 
 if __name__ == "__main__":
@@ -785,10 +854,16 @@ if __name__ == "__main__":
     p.add_argument("--out", default=str(DATA_DIR / "sci_lg_native.bin"), help="Output model binary path")
     p.add_argument("--idx-out", default=str(DATA_DIR / "sci_lg_key2row.idx"), help="Output compact hash index path")
     p.add_argument("--vectors-out", default=str(DATA_DIR / "sci_lg_vectors.bin"), help="Output portable static vectors path")
+    p.add_argument(
+        "--vectors-proj-i8-out",
+        default=str(DATA_DIR / "sci_lg_vectors_proj_i8.bin"),
+        help="Output pre-projected INT8 vectors path",
+    )
     args = p.parse_args()
     export_model(
         resolve_model_dir(args.model_dir),
         pathlib.Path(args.out),
         pathlib.Path(args.idx_out),
         pathlib.Path(args.vectors_out),
+        pathlib.Path(args.vectors_proj_i8_out) if args.vectors_proj_i8_out else None,
     )

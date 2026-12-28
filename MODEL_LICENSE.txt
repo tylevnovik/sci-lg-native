@@ -1,9 +1,10 @@
 # Model Data License Notice (CC BY-SA 3.0)
 
 本目录/发布包中的模型权重、哈希索引与词向量文件：
-- `sci_lg_native.bin`
-- `sci_lg_key2row.idx`
-- `sci_lg_vectors.bin`
+- `sci_lg_native.bin`（16.52 MB）
+- `sci_lg_key2row.idx`（53.24 MB）
+- `sci_lg_vectors_proj_i8.bin`（120.00 MB，默认打包：预投影至 `main`/`ner` 96 维后按行对称 INT8 量化）
+- `sci_lg_vectors.bin`（480.00 MB，可选无损 FP32 原始词向量，可通过 `tools/export_model.py` 导出并用 `--vectors` 切换）
 
 均衍生自官方 scispaCy 预训练模型 **`en_core_sci_lg 0.5.4`**（spaCy 3.7.5）：
 - 原作者 / 机构：Allen Institute for Artificial Intelligence (AI2)
@@ -17,8 +18,9 @@
 相比官方 `en_core_sci_lg 0.5.4` 原始发布包，本引擎仅做了如下无损格式与运行时封装转换（未对模型权重进行重新训练）：
 1. 将 `tok2vec`、`tagger`、`parser`、`ner`、`attribute_ruler`、`lemmatizer` 及分词器正则/例外表/Unicode 表导出为单文件二进制 `sci_lg_native.bin`；
 2. 将 `vocab/key2row` msgpack 哈希表重排为紧凑 CSR 二进制索引 `sci_lg_key2row.idx`；
-3. 将 `vocab/vectors` 按原字节导出为可移植文件名 `sci_lg_vectors.bin`；
-4. 清除了 manifest 中的本地绝对路径，仅保留相对文件名。
+3. 将 `vocab/vectors` 按原字节导出为可选无损 FP32 文件 `sci_lg_vectors.bin`（480.00 MB）；
+4. 将 `vocab/vectors` 分别与 `tok2vec` / `ner` 的 `static_w (96×200)` 预投影融合，并按行对称量化为 `int8 + fp32 scale`，生成默认随包发布的 `sci_lg_vectors_proj_i8.bin`（120.00 MB，`SCIVPI8` 格式）；
+5. 清除了 manifest 中的本地绝对路径，仅保留相对文件名。
 
 衍生模型数据文件继续遵循 **CC BY-SA 3.0** 协议发布；如再次分发或修改这些数据文件，请保留本署名说明并沿用相同协议。
 

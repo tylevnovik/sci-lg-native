@@ -101,6 +101,42 @@ static std::string find_model_file(const wchar_t* env_name, const char* filename
     return {};
 }
 
+static std::string find_vectors_file() {
+    std::string ev = get_env_utf8(L"SCI_LG_VECTORS");
+    if (!ev.empty() && file_exists_utf8(ev)) return ev;
+    std::string d = get_exe_dir();
+    std::string dirs[] = {
+        d + "\\model",
+        d,
+        d + "\\data",
+        d + "\\..\\data",
+        "model",
+        "data",
+        "."
+    };
+    const char* names[] = {"sci_lg_vectors_proj_i8.bin", "sci_lg_vectors.bin"};
+    for (const auto& dir : dirs) {
+        for (const char* nm : names) {
+            std::string c = dir + "\\" + nm;
+            if (file_exists_utf8(c)) return c;
+        }
+    }
+    return {};
+}
+
+static std::string detect_vectors_label(const std::string& vpath) {
+    if (vpath.empty()) return "<resolved next to model>";
+    FILE* fp = open_utf8(vpath, L"rb");
+    if (!fp) return vpath;
+    char magic[8]{};
+    size_t n = std::fread(magic, 1, 8, fp);
+    std::fclose(fp);
+    if (n == 8 && std::memcmp(magic, "SCIVPI8\0", 8) == 0) {
+        return vpath + " [pre-projected INT8, 120 MB]";
+    }
+    return vpath + " [raw FP32, 480 MB]";
+}
+
 static std::string find_bench_file() {
     std::string d = get_exe_dir();
     std::string cands[] = {
@@ -422,7 +458,7 @@ static const char* tok_name_str(int32_t t) {
 
 static void print_usage() {
     std::fprintf(stderr,
-        "sci_lg.exe — Zero-Python native en_core_sci_lg 0.5.4 CLI (v0.3.0)\n"
+        "sci_lg.exe — Zero-Python native en_core_sci_lg 0.5.4 CLI (v0.4.0)\n"
         "Defaults are tuned for maximum speed (auto threads, fast FSM tokenizer, auto fastest backend).\n\n"
         "Usage:\n"
         "  sci_lg.exe [options] \"text to analyze...\"\n"
@@ -948,7 +984,7 @@ int main() {
 
     std::string model_path = find_model_file(L"SCI_LG_MODEL", "sci_lg_native.bin");
     std::string idx_path   = find_model_file(L"SCI_LG_IDX", "sci_lg_key2row.idx");
-    std::string vec_path   = find_model_file(L"SCI_LG_VECTORS", "sci_lg_vectors.bin");
+    std::string vec_path   = find_vectors_file();
     std::string bench_path;
 
     std::string tok_name   = "fast"; // Route B default (fastest cold-cache, 100% parity)
@@ -1131,10 +1167,10 @@ int main() {
     // --info self-check
     if (do_info) {
         std::string auto_bench = bench_path.empty() ? find_bench_file() : bench_path;
-        std::printf("sci_lg.exe v0.3.0 — Environment Self-Check\n");
+        std::printf("sci_lg.exe v0.4.0 — Environment Self-Check\n");
         std::printf("  Model binary : %s\n", model_path.c_str());
         std::printf("  Hash index   : %s\n", idx_path.empty() ? "<resolved next to model>" : idx_path.c_str());
-        std::printf("  Vectors      : %s\n", vec_path.empty() ? "<resolved next to model>" : vec_path.c_str());
+        std::printf("  Vectors      : %s\n", detect_vectors_label(vec_path).c_str());
         std::printf("  Bench corpus : %s\n", auto_bench.empty() ? "<not found>" : auto_bench.c_str());
         std::printf("  CPU threads  : %d (logical: %d)\n", threads, cpu.logical_threads);
         std::printf("  CPU ISA      : AVX-512F=%s, AVX-512-VNNI=%s\n",

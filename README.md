@@ -2,23 +2,23 @@
 
 面向 AMD Zen 4 CPU 与 RDNA 2/3/4 GPU 从零重写的 `en_core_sci_lg 0.5.4`（spaCy 3.7.5）高性能原生推理引擎，完整实现原生双分词器（`fast` C++20 FSM + `pcre2` PCRE2-JIT）、`tok2vec`、`tagger`、编译版 O(1) `attribute_ruler`、`lemmatizer`、`ArcEager` 依存句法分析（含 `deprojectivize` + `set_children_from_heads`）以及 `BiluoPushDown` NER。
 
-> **v0.3.0 开箱即用完整包**：Release 提供含全部运行权重/哈希索引/词向量/内置压测语料的完整压缩包 `sci-lg-native-v0.3.0-win-x64-full.zip`，**无需 Python、无需 spaCy、无需配置 `PATH`，解压即用且默认即最快**；同时也提供仅含二进制的轻量包 `sci-lg-native-v0.3.0-win-x64-bin.zip`。
+> **v0.4.0 瘦身开箱即用完整包（~174 MB）**：Release 提供含全部运行权重/哈希索引/**预投影融合 INT8 词向量（120 MB）**/内置压测语料的瘦身完整包 `sci-lg-native-v0.4.0-win-x64-full.zip`（相比原版 505 MB 缩 **2.90×**，显存省 **4×**，推理更快且 `CPU/GPU_FP32 NER-F1 = 99.91%`），**无需 Python、无需 spaCy、无需配置 `PATH`，解压即用且默认即最快**；同时保留轻量纯二进制包 `sci-lg-native-v0.4.0-win-x64-bin.zip` 及原版 480 MB 无损 FP32 词向量导出与 `--vectors` 兼容。
 
 ---
 
 ## 快速使用指南（小白 30 秒上手）
 
-### 1. 获取发布包（推荐完整包，二选一）
+### 1. 获取发布包（推荐瘦身完整包，二选一）
 
-- **方式 A（推荐）：下载 v0.3.0 开箱即用完整包（免编译、免 Python、免配模型、免改 PATH）**
-  下载 [v0.3.0](https://github.com/tylevnovik/sci-lg-native/releases/tag/v0.3.0) 的 **`sci-lg-native-v0.3.0-win-x64-full.zip`** 解压到任意目录（支持中文路径）即可直接运行 `.\sci_lg.exe`。
+- **方式 A（推荐）：下载 v0.4.0 瘦身开箱即用完整包（仅 ~174 MB，免编译、免 Python、免配模型、免改 PATH）**
+  下载 [v0.4.0](https://github.com/tylevnovik/sci-lg-native/releases/tag/v0.4.0) 的 **`sci-lg-native-v0.4.0-win-x64-full.zip`** 解压到任意目录（支持中文路径）即可直接运行 `.\sci_lg.exe`。
   压缩包内已自带：
   - `sci_lg.exe`、`sci_lg_cpu.dll`、`sci_lg_gpu.dll`、`sci_lg_bench.exe`
-  - `model\sci_lg_native.bin`（16.52 MB）、`model\sci_lg_key2row.idx`（53.24 MB）、`model\sci_lg_vectors.bin`（480.00 MB）
+  - `model\sci_lg_native.bin`（16.52 MB）、`model\sci_lg_key2row.idx`（53.24 MB）、**`model\sci_lg_vectors_proj_i8.bin`（120.00 MB，预投影 INT8）**
   - `bench\bench_texts.json`（内置 2,048 篇科研语料）
   - `LICENSE`（MIT）、`MODEL_LICENSE.txt`（CC BY-SA 3.0）、`README_QUICKSTART.txt`
 - **方式 B：仅下载轻量二进制包 / 从源码编译**
-  - 下载 `sci-lg-native-v0.3.0-win-x64-bin.zip`，或自行编译：
+  - 下载 `sci-lg-native-v0.4.0-win-x64-bin.zip`，或自行编译：
     ```powershell
     powershell -ExecutionPolicy Bypass -File build.ps1
     # 产出：build\sci_lg.exe、build\sci_lg_cpu.dll、build\sci_lg_gpu.dll、build\sci_lg_bench.exe
@@ -27,7 +27,8 @@
     ```powershell
     $modelDir = '<path-to-en_core_sci_lg-0.5.4>'   # 或设置环境变量 $env:SCI_LG_MODEL_DIR
     python tools\export_model.py --model-dir $modelDir
-    # 产出：data\sci_lg_native.bin、data\sci_lg_key2row.idx、data\sci_lg_vectors.bin
+    # 产出：data\sci_lg_native.bin、data\sci_lg_key2row.idx、data\sci_lg_vectors_proj_i8.bin（120 MB）及可选无损 data\sci_lg_vectors.bin（480 MB）
+    # 如需无损 FP32 词向量运行，传 --vectors data\sci_lg_vectors.bin 即可
     ```
 
 > **GPU 自动探测（免配 `PATH`）**：`sci_lg_cpu.dll` 启动时会自动扫描 `ROCM_PATH\bin`、`HIP_PATH\bin` 与 `C:\Program Files\AMD\ROCm\*\bin`（新版本优先）。装有 AMD ROCm 7.x + RDNA2/3/4 显卡时无需任何环境变量配置即可自动启用 GPU；无 AMD GPU 或未装 ROCm 时静默回退到 CPU。
@@ -360,6 +361,22 @@ flowchart LR
 3. **Python 端到端的新瓶颈已彻底转移到分词器**：
    `GPU_FP32 NER_ONLY` 引擎本身只需 `9.6–14.9 ms`，而复用 spaCy 的分词器+`to_array` 要 `82–90 ms`——如果想把端到端推向数百万 tok/s，下一步唯一值得重写的是 **C++/Rust 原生分词器**。
 
+### 5.6 方案 3：预投影融合 INT8 词向量（`SCIVPI8`）实测对比
+
+将 600,000 × 200 FP32 静态词向量分别预投影至 `tok2vec` 与 `ner` 的 96 维输入空间并按行对称 INT8 量化为 `sci_lg_vectors_proj_i8.bin`（120.00 MB），运行时在 CPU（AVX-512）与 GPU（`kern_hash_embed_gather_proj_i8`）上直接融合查表反量化，**彻底省掉 `200→96` 词向量 GEMM**。
+
+| 指标 | 原版 FP32（480 MB） | **方案 3 预投影 INT8（120 MB）** | 变化 |
+| --- | ---: | ---: | ---: |
+| 词向量文件 / GPU 显存 | 480.00 MB | **120.00 MB** | **-75%（4×）** |
+| 完整开箱即用 zip 体积 | 505.24 MB | **174.39 MB** | **-65.5%（2.90×）** |
+| 引擎初始化 + GPU 上传 | 1,219.4 ms | **780.7 ms** | **快 1.56×** |
+| 254 篇 `CPU/GPU_FP32` NER-F1 / LAS / SENT | 100.00% / 100.00% / 100.00% | **99.91% / 99.73% / 100.00%** | 仅 249/254 篇差微边界 |
+| 254 篇 `CPU_INT8_ALL` NER-F1 / LAS / SENT | 99.71% / 98.43% / 100.00% | **99.64% / 99.10% / 100.00%** | `LAS` 反升 +0.67% |
+| Pure `GPU_FP32 NER_ONLY` (2,048 篇) | 9.74 ms (7.46M tok/s) | **8.95 ms (8.12M tok/s)** | **+8.8%** |
+| E2E `pcre2 + GPU_FP32 NER_ONLY` | 11.82 ms (6.15M tok/s) | **10.76 ms (6.75M tok/s)** | **+9.8%** |
+| E2E `pcre2 + CPU_INT8_ALL FULL` | 95.24 ms (763k tok/s) | **90.25 ms (805k tok/s)** | **+5.5%** |
+| E2E `fast + CPU_FP32 NER_ONLY` | 117.08 ms (621k tok/s) | **104.28 ms (697k tok/s)** | **+12.3%** |
+
 ---
 
 ## 六、一键复现命令
@@ -385,4 +402,4 @@ $env:PATH = "$env:ROCM_PATH\bin;C:\Program Files\AMD\ROCm\7.1\bin;$env:PATH"
 ## 七、开源协议与致谢
 
 - 本仓库推理引擎源代码与编译产物（`sci_lg.exe`、`sci_lg_cpu.dll`、`sci_lg_gpu.dll`、`sci_lg_bench.exe`）采用 [MIT License](LICENSE)。
-- **Git 仓库本身不包含模型权重**；`v0.3.0` 完整开箱即用 Release 包（`sci-lg-native-v0.3.0-win-x64-full.zip`）内附的转换后模型数据（`sci_lg_native.bin`、`sci_lg_key2row.idx`、`sci_lg_vectors.bin`）源自 Allen Institute for Artificial Intelligence（AI2）发布的 `en_core_sci_lg 0.5.4`（OntoNotes 5 / Common Crawl / GENIA 1.0），遵循 **CC BY-SA 3.0** 协议，详见 [MODEL_LICENSE.txt](MODEL_LICENSE.txt)。
+- **Git 仓库本身不包含模型权重**；`v0.4.0` 瘦身完整包（`sci-lg-native-v0.4.0-win-x64-full.zip`）内附的转换后模型数据（`sci_lg_native.bin`、`sci_lg_key2row.idx`、`sci_lg_vectors_proj_i8.bin`）源自 Allen Institute for Artificial Intelligence（AI2）发布的 `en_core_sci_lg 0.5.4`（OntoNotes 5 / Common Crawl / GENIA 1.0），遵循 **CC BY-SA 3.0** 协议，详见 [MODEL_LICENSE.txt](MODEL_LICENSE.txt)。

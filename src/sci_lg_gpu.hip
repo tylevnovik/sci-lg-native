@@ -146,6 +146,45 @@ __global__ void kern_hash_embed_gather(
     }
 }
 
+__global__ void kern_hash_embed_gather_proj_i8(
+    int32_t N,
+    int32_t n_tables,
+    DevHashTable t0, DevHashTable t1, DevHashTable t2,
+    DevHashTable t3, DevHashTable t4, DevHashTable t5,
+    const uint64_t* __restrict__ feats6,
+    const int32_t*  __restrict__ row_ids,
+    const int8_t*   __restrict__ proj_q,
+    const float*    __restrict__ proj_s,
+    int32_t         vec_rows,
+    float*          __restrict__ out_embed_in // (N, (n_tables+1)*96)
+) {
+    int32_t i = blockIdx.x;
+    int32_t tid = threadIdx.x; // 96 threads
+    if (i >= N || tid >= 96) return;
+    const int32_t n_in = (n_tables + 1) * 96;
+    const uint64_t* f = feats6 + size_t(i) * 6;
+    DevHashTable tables[6] = {t0, t1, t2, t3, t4, t5};
+
+    float* erow = out_embed_in + size_t(i) * n_in;
+    for (int32_t t = 0; t < n_tables; ++t) {
+        uint32_t h[4];
+        dev_murmur3_128_u64(f[tables[t].col], tables[t].seed, h);
+        uint32_t rr = static_cast<uint32_t>(tables[t].rows);
+        const float* E = tables[t].E;
+        float s = E[size_t(h[0] % rr) * 96 + tid]
+                + E[size_t(h[1] % rr) * 96 + tid]
+                + E[size_t(h[2] % rr) * 96 + tid]
+                + E[size_t(h[3] % rr) * 96 + tid];
+        erow[t * 96 + tid] = s;
+    }
+    int32_t rid = row_ids[i];
+    if (rid >= 0 && rid < vec_rows) {
+        erow[n_tables * 96 + tid] = static_cast<float>(proj_q[size_t(rid) * 96 + tid]) * proj_s[rid];
+    } else {
+        erow[n_tables * 96 + tid] = 0.0f;
+    }
+}
+
 __global__ void kern_scatter_static_proj(
     int32_t N,
     int32_t n_in,
@@ -349,6 +388,8 @@ struct DevTok2Vec {
     DevHashTable tables[6]{};
     float* emb_allocs[6]{};
     DevLinear static_w;
+    int8_t* proj_q = nullptr;
+    float*  proj_s = nullptr;
     DevLinear embed_maxout;
     float* embed_ln_g = nullptr;
     float* embed_ln_b = nullptr;
@@ -367,6 +408,8 @@ static void free_linear(DevLinear& l) {
 static void free_t2v(DevTok2Vec& t) {
     for (int i = 0; i < 6; ++i) if (t.emb_allocs[i]) hipFree(t.emb_allocs[i]);
     free_linear(t.static_w);
+    if (t.proj_q) hipFree(t.proj_q);
+    if (t.proj_s) hipFree(t.proj_s);
     free_linear(t.embed_maxout);
     if (t.embed_ln_g) hipFree(t.embed_ln_g);
     if (t.embed_ln_b) hipFree(t.embed_ln_b);
@@ -385,6 +428,7 @@ struct SciLgGpuCtx {
     hipStream_t stream = nullptr;
 
     // Resident weights (FP32 + FP16)
+    int32_t vectors_proj_i8 = 0;
     float* vectors_f32 = nullptr;
     int32_t vec_rows = 0, vec_cols = 0;
 
@@ -505,8 +549,10 @@ struct SciLgGpuCtx {
             HIP_CHECK_RC(realloc_d(d_row_ids, nt * sizeof(int32_t)));
             HIP_CHECK_RC(realloc_d(d_is_space, nt * sizeof(uint8_t)));
             HIP_CHECK_RC(realloc_d(d_embed_in, nt * 672 * sizeof(float)));
-            HIP_CHECK_RC(realloc_d(d_static_raw, nt * 200 * sizeof(float)));
-            HIP_CHECK_RC(realloc_d(d_static_proj, nt * 96 * sizeof(float)));
+            if (!vectors_proj_i8) {
+                HIP_CHECK_RC(realloc_d(d_static_raw, nt * 200 * sizeof(float)));
+                HIP_CHECK_RC(realloc_d(d_static_proj, nt * 96 * sizeof(float)));
+            }
             HIP_CHECK_RC(realloc_d(d_tokvecs, nt * 96 * sizeof(float)));
             HIP_CHECK_RC(realloc_d(d_logits, nt * 49 * sizeof(float)));
             HIP_CHECK_RC(realloc_d(d_tags, nt * sizeof(int32_t)));
@@ -575,16 +621,27 @@ struct SciLgGpuCtx {
         HIP_CHECK_RC(hipMemsetAsync(d_buf_a, 0, size_t(P_total) * 96 * sizeof(float), stream));
 
         DevHashTable dummy{};
-        kern_hash_embed_gather<<<N, 128, 0, stream>>>(
-            N, t2v.n_tables,
-            t2v.tables[0], t2v.tables[1], t2v.tables[2], t2v.tables[3],
-            t2v.n_tables > 4 ? t2v.tables[4] : dummy,
-            t2v.n_tables > 5 ? t2v.tables[5] : dummy,
-            d_feats, d_row_ids, vectors_f32, vec_rows,
-            d_embed_in, d_static_raw
-        );
-        if (gemm(use_fp16, N, t2v.static_w, d_static_raw, d_static_proj, err_buf, err_cap) != 0) return -1;
-        kern_scatter_static_proj<<<N, 96, 0, stream>>>(N, n_in, t2v.n_tables * 96, d_row_ids, d_static_proj, d_embed_in);
+        if (vectors_proj_i8) {
+            kern_hash_embed_gather_proj_i8<<<N, 96, 0, stream>>>(
+                N, t2v.n_tables,
+                t2v.tables[0], t2v.tables[1], t2v.tables[2], t2v.tables[3],
+                t2v.n_tables > 4 ? t2v.tables[4] : dummy,
+                t2v.n_tables > 5 ? t2v.tables[5] : dummy,
+                d_feats, d_row_ids, t2v.proj_q, t2v.proj_s, vec_rows,
+                d_embed_in
+            );
+        } else {
+            kern_hash_embed_gather<<<N, 128, 0, stream>>>(
+                N, t2v.n_tables,
+                t2v.tables[0], t2v.tables[1], t2v.tables[2], t2v.tables[3],
+                t2v.n_tables > 4 ? t2v.tables[4] : dummy,
+                t2v.n_tables > 5 ? t2v.tables[5] : dummy,
+                d_feats, d_row_ids, vectors_f32, vec_rows,
+                d_embed_in, d_static_raw
+            );
+            if (gemm(use_fp16, N, t2v.static_w, d_static_raw, d_static_proj, err_buf, err_cap) != 0) return -1;
+            kern_scatter_static_proj<<<N, 96, 0, stream>>>(N, n_in, t2v.n_tables * 96, d_row_ids, d_static_proj, d_embed_in);
+        }
 
         if (gemm(use_fp16, N, t2v.embed_maxout, d_embed_in, d_tmp288, err_buf, err_cap) != 0) return -1;
         kern_maxout3_ln_96<<<(N + 3) / 4, 128, 0, stream>>>(
@@ -631,16 +688,20 @@ SCI_LG_GPU_API SciLgGpuCtx* sci_lg_gpu_create(const SciLgGpuWeights* w, char* er
     RB_CHECK(rocblas_create_handle(&ctx->rb));
     RB_CHECK(rocblas_set_stream(ctx->rb, ctx->stream));
 
-    // Upload 480 MB static vectors once into 24 GB RX 7900 XTX VRAM
+    // Upload static vectors once into VRAM (120 MB pre-projected INT8 or 480 MB raw FP32)
     ctx->vec_rows = w->vectors_rows;
     ctx->vec_cols = w->vectors_cols;
-    size_t vbytes = size_t(w->vectors_rows) * w->vectors_cols * sizeof(float);
-    HIP_CHECK(hipMalloc(&ctx->vectors_f32, vbytes));
-    HIP_CHECK(hipMemcpyAsync(ctx->vectors_f32, w->vectors, vbytes, hipMemcpyHostToDevice, ctx->stream));
+    ctx->vectors_proj_i8 = w->vectors_proj_i8;
+    if (!w->vectors_proj_i8) {
+        size_t vbytes = size_t(w->vectors_rows) * w->vectors_cols * sizeof(float);
+        HIP_CHECK(hipMalloc(&ctx->vectors_f32, vbytes));
+        HIP_CHECK(hipMemcpyAsync(ctx->vectors_f32, w->vectors, vbytes, hipMemcpyHostToDevice, ctx->stream));
+    }
 
     auto upload_t2v = [&](DevTok2Vec& dst, int32_t n_tab, const float* const* embs,
                           const int32_t* rows, const int32_t* cols, const uint32_t* seeds,
-                          const float* sw, const float* emw, const float* emb, const float* elng, const float* elnb,
+                          const float* sw, const int8_t* pq, const float* ps,
+                          const float* emw, const float* emb, const float* elng, const float* elnb,
                           const float* const* cw, const float* const* cb, const float* const* clng, const float* const* clnb) -> bool {
         dst.n_tables = n_tab;
         for (int i = 0; i < n_tab; ++i) {
@@ -650,7 +711,16 @@ SCI_LG_GPU_API SciLgGpuCtx* sci_lg_gpu_create(const SciLgGpuWeights* w, char* er
             dst.tables[i] = {dst.emb_allocs[i], rows[i], cols[i], seeds[i]};
         }
         int32_t n_in = (n_tab + 1) * 96;
-        if (upload_linear(dst.static_w, sw, nullptr, 96, 200, ctx->stream, err_buf, err_cap) != 0) return false;
+        if (w->vectors_proj_i8) {
+            size_t qb = size_t(w->vectors_rows) * 96;
+            size_t sb = size_t(w->vectors_rows) * sizeof(float);
+            if (hipMalloc(&dst.proj_q, qb) != hipSuccess) return false;
+            if (hipMalloc(&dst.proj_s, sb) != hipSuccess) return false;
+            if (hipMemcpyAsync(dst.proj_q, pq, qb, hipMemcpyHostToDevice, ctx->stream) != hipSuccess) return false;
+            if (hipMemcpyAsync(dst.proj_s, ps, sb, hipMemcpyHostToDevice, ctx->stream) != hipSuccess) return false;
+        } else {
+            if (upload_linear(dst.static_w, sw, nullptr, 96, 200, ctx->stream, err_buf, err_cap) != 0) return false;
+        }
         if (upload_linear(dst.embed_maxout, emw, emb, 288, n_in, ctx->stream, err_buf, err_cap) != 0) return false;
         if (hipMalloc(&dst.embed_ln_g, 96 * sizeof(float)) != hipSuccess) return false;
         if (hipMalloc(&dst.embed_ln_b, 96 * sizeof(float)) != hipSuccess) return false;
@@ -667,7 +737,8 @@ SCI_LG_GPU_API SciLgGpuCtx* sci_lg_gpu_create(const SciLgGpuWeights* w, char* er
     };
 
     if (!upload_t2v(ctx->main_t2v, 6, w->t2v_emb, w->t2v_emb_rows, w->t2v_emb_cols, w->t2v_emb_seeds,
-                    w->t2v_static_w, w->t2v_embed_maxout_w, w->t2v_embed_maxout_b, w->t2v_embed_ln_g, w->t2v_embed_ln_b,
+                    w->t2v_static_w, w->vectors_main_q, w->vectors_main_s,
+                    w->t2v_embed_maxout_w, w->t2v_embed_maxout_b, w->t2v_embed_ln_g, w->t2v_embed_ln_b,
                     w->t2v_cnn_w, w->t2v_cnn_b, w->t2v_cnn_ln_g, w->t2v_cnn_ln_b)) {
         delete ctx; return nullptr;
     }
@@ -676,7 +747,8 @@ SCI_LG_GPU_API SciLgGpuCtx* sci_lg_gpu_create(const SciLgGpuWeights* w, char* er
     if (upload_linear(ctx->parser_pre, w->parser_pre_w, nullptr, 3072, 128, ctx->stream, err_buf, err_cap) != 0) { delete ctx; return nullptr; }
 
     if (!upload_t2v(ctx->ner_t2v, 4, w->ner_t2v_emb, w->ner_t2v_emb_rows, w->ner_t2v_emb_cols, w->ner_t2v_emb_seeds,
-                    w->ner_t2v_static_w, w->ner_t2v_embed_maxout_w, w->ner_t2v_embed_maxout_b, w->ner_t2v_embed_ln_g, w->ner_t2v_embed_ln_b,
+                    w->ner_t2v_static_w, w->vectors_ner_q, w->vectors_ner_s,
+                    w->ner_t2v_embed_maxout_w, w->ner_t2v_embed_maxout_b, w->ner_t2v_embed_ln_g, w->ner_t2v_embed_ln_b,
                     w->ner_t2v_cnn_w, w->ner_t2v_cnn_b, w->ner_t2v_cnn_ln_g, w->ner_t2v_cnn_ln_b)) {
         delete ctx; return nullptr;
     }

@@ -56,6 +56,8 @@ struct Tok2VecWeights {
     HashEmbedTable tables[6];
     PackedLinearFP32 static_w_f32;
     PackedLinearINT8 static_w_i8;
+    const int8_t* static_proj_q = nullptr; // (vectors_rows, 96) if pre-projected INT8
+    const float*  static_proj_s = nullptr; // (vectors_rows)
     PackedLinearFP32 embed_maxout_f32; // (288, n_in)
     PackedLinearINT8 embed_maxout_i8;
     const float* embed_ln_g = nullptr;
@@ -129,8 +131,13 @@ struct ModelData {
     MappedFile vectors_file;
     MappedFile idx_file;
 
-    // Vectors (600,000 x 200 FP32)
-    const float* vectors = nullptr;
+    // Vectors: raw (600,000 x 200 FP32) or pre-projected INT8 (SCIVPI8: 600,000 x 96 for main & ner)
+    bool          vectors_proj_i8 = false;
+    const float*  vectors = nullptr;
+    const int8_t* vectors_main_q = nullptr;
+    const float*  vectors_main_s = nullptr;
+    const int8_t* vectors_ner_q = nullptr;
+    const float*  vectors_ner_s = nullptr;
     int32_t vectors_rows = 0;
     int32_t vectors_cols = 0;
     size_t  vectors_data_offset = 128;

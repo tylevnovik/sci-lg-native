@@ -71,6 +71,13 @@ typedef struct SciLgGpuWeights {
     const float* vectors;
     int32_t      vectors_rows;
     int32_t      vectors_cols;
+
+    // Optional pre-projected INT8 static vectors (SCIVPI8: 600000 x 96 for main & ner)
+    int32_t       vectors_proj_i8;
+    const int8_t* vectors_main_q;
+    const float*  vectors_main_s;
+    const int8_t* vectors_ner_q;
+    const float*  vectors_ner_s;
 } SciLgGpuWeights;
 
 typedef struct SciLgGpuOutputs {

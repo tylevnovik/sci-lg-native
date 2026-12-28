@@ -1,17 +1,25 @@
 ============================================================
-sci_lg.exe v0.3.0 — 零 Python 原生科研 NLP 引擎 (30 秒速查)
+sci_lg.exe v0.4.0 — 零 Python 原生科研 NLP 引擎 (30 秒速查)
 ============================================================
 
-开箱即用：无需安装 Python、无需安装 spaCy、无需手动配置 PATH！
+开箱即用（瘦身版仅 ~174 MB）：无需安装 Python、无需安装 spaCy、无需手动配置 PATH！
 解压后目录自带：
-  sci_lg.exe              零 Python 独立命令行工具（默认即最快）
-  sci_lg_cpu.dll          Zen 4 AVX-512 / VNNI + PCRE2-JIT + Fast FSM 引擎
-  sci_lg_gpu.dll          AMD ROCm HIP GPU 加速模块（RDNA2/3/4）
-  sci_lg_bench.exe        独立底层微基准工具
-  model\                  已打包全部模型权重、CSR 哈希索引、词向量
-  bench\bench_texts.json  内置 2,048 篇科研语料（用于一键复现峰值速度）
-  LICENSE                 引擎 MIT 协议
-  MODEL_LICENSE.txt       模型数据 CC BY-SA 3.0 署名与改动说明
+  sci_lg.exe                        零 Python 独立命令行工具（默认即最快）
+  sci_lg_cpu.dll                    Zen 4 AVX-512 / VNNI + PCRE2-JIT + Fast FSM 引擎
+  sci_lg_gpu.dll                    AMD ROCm HIP GPU 加速模块（RDNA2/3/4）
+  sci_lg_bench.exe                  独立底层微基准工具
+  model\sci_lg_native.bin           神经网络权重、规则表与双分词器元数据 (16.52 MB)
+  model\sci_lg_key2row.idx          408.7 万词形 CSR 哈希索引 (53.24 MB)
+  model\sci_lg_vectors_proj_i8.bin  预投影融合 INT8 词向量 (120.00 MB，省 4x 显存与体积)
+  bench\bench_texts.json            内置 2,048 篇科研语料（用于一键复现峰值速度）
+  LICENSE                           引擎 MIT 协议
+  MODEL_LICENSE.txt                 模型数据 CC BY-SA 3.0 署名与改动说明
+
+实测峰值（7800X3D 16T + RX 7900 XTX）：
+  - 纯推理 GPU_FP32 NER_ONLY : 8.12M tok/s (8.95 ms)
+  - 零 Python E2E GPU NER    : 6.75M tok/s (10.76 ms)
+  - 零 Python E2E CPU FULL   : 805k tok/s  (90.25 ms)
+  - CPU/GPU_FP32 NER-F1      : 99.91% (LAS 99.73%, SENT 100.00%)
 
 ------------------------------------------------------------
 1. 环境自检（确认模型、CPU AVX-512/VNNI、AMD GPU 状态）

@@ -319,9 +319,14 @@ struct GpuBindings {
         gw.ner_pre_pad = m.ner_pre_pad;
         gw.ner_up_w    = m.ner_up_f32.W_raw;
         gw.ner_up_b    = m.ner_up_f32.b;
-        gw.vectors      = m.vectors;
-        gw.vectors_rows = m.vectors_rows;
-        gw.vectors_cols = m.vectors_cols;
+        gw.vectors         = m.vectors;
+        gw.vectors_rows    = m.vectors_rows;
+        gw.vectors_cols    = m.vectors_cols;
+        gw.vectors_proj_i8 = m.vectors_proj_i8 ? 1 : 0;
+        gw.vectors_main_q  = m.vectors_main_q;
+        gw.vectors_main_s  = m.vectors_main_s;
+        gw.vectors_ner_q   = m.vectors_ner_q;
+        gw.vectors_ner_s   = m.vectors_ner_s;
 
         char ebuf[512]{};
         ctx = create_fn(&gw, ebuf, sizeof(ebuf));

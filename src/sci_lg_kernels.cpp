@@ -432,9 +432,11 @@ void run_tok2vec_doc(
     size_t mark = arena.save();
     const int32_t n_in = (w.n_tables + 1) * 96; // 672 (main) or 480 (ner)
 
-    // 1. MultiHashEmbed + StaticVectors gather
+    // 1. MultiHashEmbed + StaticVectors gather (fused zero-GEMM fast path when pre-projected INT8)
+    const bool use_proj_i8 = (w.static_proj_q != nullptr && w.static_proj_s != nullptr);
+    const int32_t sv_off = w.n_tables * 96;
     float* embed_in = arena.alloc<float>(size_t(L) * n_in);
-    float* static_raw = arena.alloc<float>(size_t(L) * 200);
+    float* static_raw = use_proj_i8 ? nullptr : arena.alloc<float>(size_t(L) * 200);
     for (int32_t i = 0; i < L; ++i) {
         float* erow = embed_in + size_t(i) * n_in;
         const uint64_t* f = feats6 + size_t(i) * 6;
@@ -459,27 +461,43 @@ void run_tok2vec_doc(
             }
         }
         int32_t rid = row_ids[i];
-        float* srow = static_raw + size_t(i) * 200;
-        if (rid >= 0 && rid < model.vectors_rows) {
-            std::memcpy(srow, model.vectors + size_t(rid) * 200, 200 * sizeof(float));
+        if (use_proj_i8) {
+            float* dst = erow + sv_off;
+            if (rid >= 0 && rid < model.vectors_rows) {
+                const int8_t* qrow = w.static_proj_q + size_t(rid) * 96;
+                __m512 vs = _mm512_set1_ps(w.static_proj_s[rid]);
+                for (int32_t d = 0; d < 96; d += 16) {
+                    __m128i q8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qrow + d));
+                    __m512 fv = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q8)), vs);
+                    _mm512_storeu_ps(dst + d, fv);
+                }
+            } else {
+                std::memset(dst, 0, 96 * sizeof(float));
+            }
         } else {
-            std::memset(srow, 0, 200 * sizeof(float));
+            float* srow = static_raw + size_t(i) * 200;
+            if (rid >= 0 && rid < model.vectors_rows) {
+                std::memcpy(srow, model.vectors + size_t(rid) * 200, 200 * sizeof(float));
+            } else {
+                std::memset(srow, 0, 200 * sizeof(float));
+            }
         }
     }
 
-    // Static vector linear projection (200 -> 96) directly into last 96 cols of embed_in
-    float* static_proj = arena.alloc<float>(size_t(L) * 96);
-    if (use_int8) {
-        gemm_int8_vnni_packed(static_raw, L, w.static_w_i8, static_proj, arena);
-    } else {
-        gemm_fp32_packed(static_raw, L, w.static_w_f32, static_proj);
-    }
-    const int32_t sv_off = w.n_tables * 96;
-    for (int32_t i = 0; i < L; ++i) {
-        if (row_ids[i] < 0) {
-            std::memset(embed_in + size_t(i) * n_in + sv_off, 0, 96 * sizeof(float));
+    if (!use_proj_i8) {
+        // Static vector linear projection (200 -> 96) directly into last 96 cols of embed_in
+        float* static_proj = arena.alloc<float>(size_t(L) * 96);
+        if (use_int8) {
+            gemm_int8_vnni_packed(static_raw, L, w.static_w_i8, static_proj, arena);
         } else {
-            std::memcpy(embed_in + size_t(i) * n_in + sv_off, static_proj + size_t(i) * 96, 96 * sizeof(float));
+            gemm_fp32_packed(static_raw, L, w.static_w_f32, static_proj);
+        }
+        for (int32_t i = 0; i < L; ++i) {
+            if (row_ids[i] < 0) {
+                std::memset(embed_in + size_t(i) * n_in + sv_off, 0, 96 * sizeof(float));
+            } else {
+                std::memcpy(embed_in + size_t(i) * n_in + sv_off, static_proj + size_t(i) * 96, 96 * sizeof(float));
+            }
         }
     }
 
