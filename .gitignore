@@ -1,0 +1,27 @@
+# Build & release outputs
+build/
+dist/
+
+# Exported model binaries, indexes & generated corpora (do not redistribute model weights)
+data/
+
+# Python caches
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Compiler & linker artifacts
+*.obj
+*.pdb
+*.exp
+*.lib
+*.dll
+*.exe
+*.idx
+
+# Local IDE / OS junk
+.vscode/
+.idea/
+*.log
+Thumbs.db
+.DS_Store
