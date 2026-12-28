@@ -135,11 +135,15 @@ echo [3/4] Compiling build\sci_lg.exe (Zero-Python standalone CLI)...
   -I"$proj\include" ^
   "$proj\src\sci_lg_cli.cpp" ^
   "$build\sci_lg_cpu.lib" ^
+  -lshell32 ^
   -o "$build\sci_lg.exe"
 if errorlevel 1 exit /b 1
 
-echo [4/4] Compiling build\sci_lg_gpu.dll (AMD RX 7900 XTX gfx1100 ROCm)...
-"$rocmBin\clang++.exe" -x hip -std=c++17 -O3 -DNDEBUG --offload-arch=gfx1100 --rocm-path="$RocmPath" -shared ^
+echo [4/4] Compiling build\sci_lg_gpu.dll (AMD RDNA2/RDNA3/RDNA4 ROCm)...
+"$rocmBin\clang++.exe" -x hip -std=c++17 -O3 -DNDEBUG ^
+  --offload-arch=gfx1030 --offload-arch=gfx1100 --offload-arch=gfx1101 --offload-arch=gfx1102 ^
+  --offload-arch=gfx1200 --offload-arch=gfx1201 ^
+  --rocm-path="$RocmPath" -shared ^
   -D__HIP_PLATFORM_AMD__ -I"$proj\include" -I"$rocmInc" ^
   "$proj\src\sci_lg_gpu.hip" ^
   -L"$rocmLib" -lamdhip64 -lrocblas ^

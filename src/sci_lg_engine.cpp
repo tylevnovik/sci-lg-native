@@ -9,6 +9,7 @@
 #include "sci_lg_tokenizer.hpp"
 #include "sci_lg_transitions.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -175,6 +176,7 @@ private:
 // Dynamic GPU DLL loader
 struct GpuBindings {
     HMODULE dll = nullptr;
+    std::vector<DLL_DIRECTORY_COOKIE> dll_cookies;
     using CreateFn  = SciLgGpuCtx* (*)(const SciLgGpuWeights*, char*, int32_t);
     using DestroyFn = void (*)(SciLgGpuCtx*);
     using RunFn     = int32_t (*)(SciLgGpuCtx*, int32_t, int32_t, int32_t, int32_t, int32_t,
@@ -188,6 +190,20 @@ struct GpuBindings {
     ~GpuBindings() {
         if (ctx && destroy_fn) destroy_fn(ctx);
         if (dll) FreeLibrary(dll);
+        for (auto c : dll_cookies) {
+            if (c) RemoveDllDirectory(c);
+        }
+    }
+
+    static bool dir_exists_w(const std::wstring& p) {
+        DWORD attr = GetFileAttributesW(p.c_str());
+        return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+    }
+
+    void add_search_dir(const std::wstring& dir) {
+        if (dir.empty() || !dir_exists_w(dir)) return;
+        DLL_DIRECTORY_COOKIE c = AddDllDirectory(dir.c_str());
+        if (c) dll_cookies.push_back(c);
     }
 
     bool init(const ModelData& m, std::string& err) {
@@ -199,8 +215,50 @@ struct GpuBindings {
         GetModuleFileNameW(self, path_buf, MAX_PATH);
         std::wstring dir(path_buf);
         size_t sl = dir.find_last_of(L"\\/");
+        std::wstring self_dir = (sl != std::wstring::npos ? dir.substr(0, sl) : L"");
         std::wstring gpu_dll = (sl != std::wstring::npos ? dir.substr(0, sl + 1) : L"") + L"sci_lg_gpu.dll";
-        dll = LoadLibraryW(gpu_dll.c_str());
+
+        // Auto-discover AMD ROCm bin directories so users never need to edit PATH manually
+        auto push_env_bin = [&](const wchar_t* name) {
+            wchar_t ebuf[MAX_PATH]{};
+            DWORD n = GetEnvironmentVariableW(name, ebuf, MAX_PATH);
+            if (n > 0 && n < MAX_PATH) {
+                std::wstring base(ebuf, n);
+                while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) base.pop_back();
+                add_search_dir(base + L"\\bin");
+            }
+        };
+        push_env_bin(L"ROCM_PATH");
+        push_env_bin(L"HIP_PATH");
+
+        // Enumerate C:\Program Files\AMD\ROCm\* descending (prefer newest version, e.g. 7.1)
+        WIN32_FIND_DATAW fd{};
+        HANDLE hFind = FindFirstFileW(L"C:\\Program Files\\AMD\\ROCm\\*", &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            std::vector<std::wstring> versions;
+            do {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                    fd.cFileName[0] != L'.') {
+                    versions.emplace_back(fd.cFileName);
+                }
+            } while (FindNextFileW(hFind, &fd));
+            FindClose(hFind);
+            std::sort(versions.begin(), versions.end(), std::greater<std::wstring>());
+            for (const auto& v : versions) {
+                add_search_dir(L"C:\\Program Files\\AMD\\ROCm\\" + v + L"\\bin");
+            }
+        }
+        add_search_dir(self_dir);
+
+        dll = LoadLibraryExW(
+            gpu_dll.c_str(), nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+            LOAD_LIBRARY_SEARCH_USER_DIRS |
+            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+        );
+        if (!dll) {
+            dll = LoadLibraryW(gpu_dll.c_str());
+        }
         if (!dll) {
             err = "Could not load sci_lg_gpu.dll (error " + std::to_string(GetLastError()) + ")";
             return false;

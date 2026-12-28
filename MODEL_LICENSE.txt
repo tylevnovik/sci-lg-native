@@ -1,0 +1,27 @@
+# Model Data License Notice (CC BY-SA 3.0)
+
+本目录/发布包中的模型权重、哈希索引与词向量文件：
+- `sci_lg_native.bin`
+- `sci_lg_key2row.idx`
+- `sci_lg_vectors.bin`
+
+均衍生自官方 scispaCy 预训练模型 **`en_core_sci_lg 0.5.4`**（spaCy 3.7.5）：
+- 原作者 / 机构：Allen Institute for Artificial Intelligence (AI2)
+- 原始来源：https://allenai.github.io/SciSpaCy/
+- 原始训练数据源：OntoNotes 5、Common Crawl、GENIA 1.0
+- 原始协议：**Creative Commons Attribution-ShareAlike 3.0 Unported (CC BY-SA 3.0)**
+  https://creativecommons.org/licenses/by-sa/3.0/
+
+## 格式转换与改动说明
+
+相比官方 `en_core_sci_lg 0.5.4` 原始发布包，本引擎仅做了如下无损格式与运行时封装转换（未对模型权重进行重新训练）：
+1. 将 `tok2vec`、`tagger`、`parser`、`ner`、`attribute_ruler`、`lemmatizer` 及分词器正则/例外表/Unicode 表导出为单文件二进制 `sci_lg_native.bin`；
+2. 将 `vocab/key2row` msgpack 哈希表重排为紧凑 CSR 二进制索引 `sci_lg_key2row.idx`；
+3. 将 `vocab/vectors` 按原字节导出为可移植文件名 `sci_lg_vectors.bin`；
+4. 清除了 manifest 中的本地绝对路径，仅保留相对文件名。
+
+衍生模型数据文件继续遵循 **CC BY-SA 3.0** 协议发布；如再次分发或修改这些数据文件，请保留本署名说明并沿用相同协议。
+
+## 引擎代码与可执行文件协议
+
+推理引擎源代码及编译产物（`sci_lg.exe`、`sci_lg_cpu.dll`、`sci_lg_gpu.dll`、`sci_lg_bench.exe`）采用 **MIT License** 发布，详见同目录 `LICENSE`。

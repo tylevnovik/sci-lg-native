@@ -1,60 +1,121 @@
 # `sci-lg-native`：`en_core_sci_lg 0.5.4` 原生 C++ / AVX-512 / VNNI / ROCm HIP 推理引擎
 
-面向 AMD Zen 4 CPU 与 RDNA 3 GPU 从零重写的 `en_core_sci_lg 0.5.4`（spaCy 3.7.5）高性能原生推理引擎，完整实现 `tok2vec`、`tagger`、编译版 O(1) `attribute_ruler`、`lemmatizer`、`ArcEager` 依存句法分析（含 `deprojectivize` + `set_children_from_heads`）以及 `BiluoPushDown` NER。
+面向 AMD Zen 4 CPU 与 RDNA 2/3/4 GPU 从零重写的 `en_core_sci_lg 0.5.4`（spaCy 3.7.5）高性能原生推理引擎，完整实现原生双分词器（`fast` C++20 FSM + `pcre2` PCRE2-JIT）、`tok2vec`、`tagger`、编译版 O(1) `attribute_ruler`、`lemmatizer`、`ArcEager` 依存句法分析（含 `deprojectivize` + `set_children_from_heads`）以及 `BiluoPushDown` NER。
 
-本仓库**不包含**官方模型权重或导出后的词向量数据文件，运行前请自行准备官方 `en_core_sci_lg 0.5.4` 模型并通过导出脚本生成本地二进制包。
+> **v0.3.0 开箱即用完整包**：Release 提供含全部运行权重/哈希索引/词向量/内置压测语料的完整压缩包 `sci-lg-native-v0.3.0-win-x64-full.zip`，**无需 Python、无需 spaCy、无需配置 `PATH`，解压即用且默认即最快**；同时也提供仅含二进制的轻量包 `sci-lg-native-v0.3.0-win-x64-bin.zip`。
 
 ---
 
-## 快速使用指南
+## 快速使用指南（小白 30 秒上手）
 
-### 0. 前置准备（只需做一次）
+### 1. 获取发布包（推荐完整包，二选一）
 
-准备好官方 `en_core_sci_lg 0.5.4`（需 Python + `spacy==3.7.5` 环境），导出本地二进制模型包和紧凑 Hash 索引：
+- **方式 A（推荐）：下载 v0.3.0 开箱即用完整包（免编译、免 Python、免配模型、免改 PATH）**
+  下载 [v0.3.0](https://github.com/tylevnovik/sci-lg-native/releases/tag/v0.3.0) 的 **`sci-lg-native-v0.3.0-win-x64-full.zip`** 解压到任意目录（支持中文路径）即可直接运行 `.\sci_lg.exe`。
+  压缩包内已自带：
+  - `sci_lg.exe`、`sci_lg_cpu.dll`、`sci_lg_gpu.dll`、`sci_lg_bench.exe`
+  - `model\sci_lg_native.bin`（16.52 MB）、`model\sci_lg_key2row.idx`（53.24 MB）、`model\sci_lg_vectors.bin`（480.00 MB）
+  - `bench\bench_texts.json`（内置 2,048 篇科研语料）
+  - `LICENSE`（MIT）、`MODEL_LICENSE.txt`（CC BY-SA 3.0）、`README_QUICKSTART.txt`
+- **方式 B：仅下载轻量二进制包 / 从源码编译**
+  - 下载 `sci-lg-native-v0.3.0-win-x64-bin.zip`，或自行编译：
+    ```powershell
+    powershell -ExecutionPolicy Bypass -File build.ps1
+    # 产出：build\sci_lg.exe、build\sci_lg_cpu.dll、build\sci_lg_gpu.dll、build\sci_lg_bench.exe
+    ```
+  - 然后用官方 `en_core_sci_lg 0.5.4`（Python + `spacy==3.7.5`）导出便携模型包到 `data\`（导出 manifest 仅存相对文件名，无本机路径）：
+    ```powershell
+    $modelDir = '<path-to-en_core_sci_lg-0.5.4>'   # 或设置环境变量 $env:SCI_LG_MODEL_DIR
+    python tools\export_model.py --model-dir $modelDir
+    # 产出：data\sci_lg_native.bin、data\sci_lg_key2row.idx、data\sci_lg_vectors.bin
+    ```
+
+> **GPU 自动探测（免配 `PATH`）**：`sci_lg_cpu.dll` 启动时会自动扫描 `ROCM_PATH\bin`、`HIP_PATH\bin` 与 `C:\Program Files\AMD\ROCm\*\bin`（新版本优先）。装有 AMD ROCm 7.x + RDNA2/3/4 显卡时无需任何环境变量配置即可自动启用 GPU；无 AMD GPU 或未装 ROCm 时静默回退到 CPU。
+
+### 2. 零 Python 独立 CLI：`sci_lg.exe`（默认即最快 + 全参数可调）
+
+**默认值策略（无需记一堆参数，直接跑就是最优速度）**：
+- `--threads auto`：自动使用全部逻辑 CPU 核心（如 7800X3D 自动 16T）
+- `--tokenizer fast`：默认 **路线 B（纯 C++20 科研 FSM）**，冷态未见词比 `pcre2` 快 **~1.9×**，254/254 完全一致
+- `--backend auto`：`--pipe ner_only` 且检测到 AMD GPU 时自动选 **`gpu_fp32`**（6.30M tok/s 无损），否则选 **`cpu_int8`**；`--pipe full/syntax` 默认选 **`cpu_int8`**（760k tok/s，比 GPU FULL 更快）
+- `--batch-size 2048`：大文件/管道自动分块流式推理，稳住内存与显存
+- `--format auto`：命令行单句/多句默认 `table`，批处理文件/管道默认 `jsonl`
 
 ```powershell
-# 假设你的 spacy 3.7.5 环境与模型已就绪
-$modelDir = '<path-to-en_core_sci_lg-0.5.4>'   # 或设置环境变量 $env:SCI_LG_MODEL_DIR
-python tools\export_model.py --model-dir $modelDir
-# 产出：
-#   data\sci_lg_native.bin   (16.30 MB，权重 + 编译规则表)
-#   data\sci_lg_key2row.idx  (53.24 MB，4,087,446 键紧凑 CSR 索引)
+# 1) 环境自检（模型路径、AVX-512/VNNI、AMD GPU 状态、默认最快配置）
+.\sci_lg.exe --info
+
+# 2) 单句直接跑（支持位置参数与科研 Unicode 字符）
+.\sci_lg.exe "10 μg/mL IL-1β ± 0.5 inhibits EGFR signaling."
+
+# 3) 一键无损对齐官方 spaCy FP32（等价 --tokenizer pcre2 --backend cpu_fp32）
+.\sci_lg.exe --exact "Aspirin inhibits platelet aggregation."
+
+# 4) 仅抽实体（有 AMD ROCm GPU 自动走 gpu_fp32 极速通道，否则自动走 cpu_int8）
+.\sci_lg.exe --pipe ner_only "EGFR mutations drive resistance in lung cancer."
 ```
 
-> 仅在**需要运行 GPU 后端**时，才需要将 ROCm `bin` 目录加入 `PATH`（默认自动探测 `$env:ROCM_PATH\bin` 或 `C:\Program Files\AMD\ROCm\7.1\bin`）。只跑 CPU 后端（`CPU_FP32` / `CPU_INT8_*`）无需 GPU 驱动。
-
-### 1. 获取二进制（二选一）
-
-- **方式 A：直接下载 Release 预编译包（免编译）**
-  下载 [v0.1.0](https://github.com/tylevnovik/sci-lg-native/releases/tag/v0.1.0) 的 `sci-lg-native-v0.1.0-win-x64.zip` 解压即可（`python/sci_lg_native.py` 会自动查找根目录或 `build/` 下的 `sci_lg_cpu.dll`）。
-- **方式 B：从源码编译**
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File build.ps1
-  # 产出：build\sci_lg_cpu.dll、build\sci_lg_gpu.dll、build\sci_lg_bench.exe
-  ```
-
-### 2. 零 Python 独立原生 CLI：`sci_lg.exe`（推荐）
-
-已内置**两套** 100% 原生 C++ 分词器（无需安装 Python 或 spaCy），可通过 `--tokenizer` 自由切换：
-- `pcre2`（**路线 A，默认**）：静态编入 **PCRE2 10.44（JIT + Unicode）**，完整执行 scispaCy 官方 3 条正则（含前瞻/后瞻）+ 1,367 例外表。
-- `fast`（**路线 B**）：**零正则纯 C++20 手写科研分词状态机**，冷态未见词比 `pcre2` 快 **~1.9×**。
+#### 纯 CLI 批处理全写法（流式分块，可直接跑百万行大语料）
 
 ```powershell
-# 完整管线（表格输出；自动探测 data\sci_lg_native.bin 与 data\sci_lg_key2row.idx）
-.\build\sci_lg.exe --tokenizer pcre2 --backend cpu_fp32 --pipe full --text "Aspirin inhibits platelet aggregation."
+# (A) 纯文本文件（每行 1 篇）→ 直接写 UTF-8 JSONL（避免 PowerShell '>' 重定向 UTF-16LE 乱码）
+.\sci_lg.exe -i .\abstracts.txt --pipe full --batch-size 2048 -o .\out.jsonl
 
-# 管道流式输入 + 路线 B 快速分词 + RX 7900 XTX GPU 极速 NER（JSON 输出）
-"EGFR mutations drive resistance in lung cancer." | `
-  .\build\sci_lg.exe --stdin --tokenizer fast --backend gpu_fp32 --pipe ner_only --format json
+# (B) 纯文本文件 → 极速仅抽实体（tab 分隔）
+.\sci_lg.exe -i .\abstracts.txt --pipe ner_only --format ents -o .\ents.tsv
 
-# 按行处理大文件，仅输出 tab 分隔实体
-.\build\sci_lg.exe --file abstracts.txt --tokenizer fast --backend cpu_int8 --pipe ner_only --threads 16 --format ents
+# (C) JSONL 文件批处理（提取指定字段，默认 "text"）→ 输出单个合法 JSON 数组
+.\sci_lg.exe --jsonl-in .\papers.jsonl --text-field abstract --batch-size 1024 --format json -o .\out.json
 
-# 内置路线 A vs 路线 B 纯分词与端到端速度对比基准
-.\build\sci_lg.exe --bench-texts data\bench_texts.json --threads 16 --reps 5
+# (D) JSON 字符串数组文件 → CoNLL 风格 TSV 输出
+.\sci_lg.exe --json-in .\bench\bench_texts.json --format tsv -o .\out.tsv
+
+# (E) 标准输入管道流式处理（边读边算边 flush 输出）
+Get-Content .\abstracts.txt -Encoding UTF8 | `
+  .\sci_lg.exe --stdin --pipe ner_only --format jsonl -o .\out.jsonl
+
+# (F) 保留空行，输出行号与输入严格 1:1 对齐
+.\sci_lg.exe -i .\abstracts.txt --keep-empty --format ents -o .\ents.tsv
 ```
 
-> 若使用 Python 封装：同样可用 `python python\sci_lg_native.py --model-dir $modelDir --backend cpu_fp32 --pipe full --text "Aspirin inhibits platelet aggregation."`
+#### 一键复现全部峰值速度
+
+```powershell
+# 自动使用随包内置的 bench\bench_texts.json，依次跑：
+#   [1/3] 纯原生分词 A(pcre2) vs B(fast) 冷/热态
+#   [2/3] 零 Python 原文端到端 E2E
+#   [3/3] 预分词纯推理峰值 (复现 GPU_FP32 NER_ONLY 7.5M+ tok/s)
+.\sci_lg.exe --bench
+
+# 包含 cpu_int8_mixed / gpu_fp16 / syntax 全矩阵
+.\sci_lg.exe --bench --bench-all --reps 5
+```
+
+#### `sci_lg.exe` 全参数速查
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `"文本..."` / `--text "..."` | — | 直接传输入文本（支持多个位置参数或重复 `--text`） |
+| `-i, --input, --file <path>` | — | UTF-8 纯文本文件（每行 1 篇，流式读取） |
+| `--jsonl-in <path>` | — | JSONL 文件（按 `--text-field` 提取顶层字符串字段，支持嵌套跳过） |
+| `--text-field <name>` | `text` | `--jsonl-in` 要读取的字段名 |
+| `--json-in <path>` | — | JSON 字符串数组文件 `["doc1", ...]` |
+| `--stdin` / `-` | — | 从标准输入按行流式读取 |
+| `--keep-empty` | 关 | 保留空行以保持 1:1 行号对齐 |
+| `--batch-size <N>` | `2048` | 流式批大小（`0` 表示整批不分块） |
+| `-o, --output <path>` | `stdout` | 直写无 BOM UTF-8 文件（1 MB 缓冲） |
+| `--format <fmt>` | `auto` | `auto` / `table` / `json` / `jsonl` / `ents` / `tsv` |
+| `--pipe <mode>` | `full` | `full` / `ner_only` / `syntax` |
+| `--backend <mode>` | `auto` | `auto` / `cpu_int8` / `cpu_int8_mixed` / `cpu_fp32` / `gpu_fp32` / `gpu_fp16` |
+| `--tokenizer <mode>` | `fast` | `fast`（路线 B FSM）/ `pcre2`（路线 A PCRE2-JIT） |
+| `--exact` | 关 | 一键无损对齐官方 spaCy（`--tokenizer pcre2 --backend cpu_fp32`） |
+| `--threads <N\|auto>` | `auto` | 工作线程数（默认自动用满逻辑核） |
+| `--cache` / `--no-cache` | 开 | 开启/关闭每线程分词缓存 |
+| `--no-gpu` | 关 | 禁用 GPU 探测与初始化 |
+| `--model` / `--idx` / `--vectors` | 自动探测 | 覆盖模型文件（也支持环境变量 `SCI_LG_MODEL` / `SCI_LG_IDX` / `SCI_LG_VECTORS`） |
+| `--info` | — | 打印路径、CPU AVX-512/VNNI、GPU 状态与默认最优配置 |
+| `--bench` / `--bench-texts` / `--bench-all` / `--reps` | — | 一键复现分词 + E2E + 纯推理峰值基准 |
+| `--stats` / `-q, --quiet` | — | 强制打印 / 静默批处理吞吐摘要（输出到 `stderr`） |
 
 ### 3. Python 集成示例
 
@@ -323,5 +384,5 @@ $env:PATH = "$env:ROCM_PATH\bin;C:\Program Files\AMD\ROCm\7.1\bin;$env:PATH"
 
 ## 七、开源协议与致谢
 
-- 本仓库推理引擎源代码采用 [MIT License](LICENSE)。
-- 官方 `en_core_sci_lg 0.5.4` 模型权重与词表归 Allen Institute for AI（AI2）所有，按 CC BY-SA 3.0 协议发布；本仓库与 Release 均不包含模型权重。
+- 本仓库推理引擎源代码与编译产物（`sci_lg.exe`、`sci_lg_cpu.dll`、`sci_lg_gpu.dll`、`sci_lg_bench.exe`）采用 [MIT License](LICENSE)。
+- **Git 仓库本身不包含模型权重**；`v0.3.0` 完整开箱即用 Release 包（`sci-lg-native-v0.3.0-win-x64-full.zip`）内附的转换后模型数据（`sci_lg_native.bin`、`sci_lg_key2row.idx`、`sci_lg_vectors.bin`）源自 Allen Institute for Artificial Intelligence（AI2）发布的 `en_core_sci_lg 0.5.4`（OntoNotes 5 / Common Crawl / GENIA 1.0），遵循 **CC BY-SA 3.0** 协议，详见 [MODEL_LICENSE.txt](MODEL_LICENSE.txt)。

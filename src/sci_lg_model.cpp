@@ -21,6 +21,39 @@ static std::wstring utf8_to_wide(const char* s) {
     return w;
 }
 
+static bool file_exists_utf8(const std::string& path) {
+    if (path.empty()) return false;
+    std::wstring wp = utf8_to_wide(path.c_str());
+    DWORD attr = GetFileAttributesW(wp.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static bool is_abs_path(const std::string& p) {
+    if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':') return true;
+    if (p.size() >= 2 && (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')) return true;
+    if (!p.empty() && (p[0] == '/' || p[0] == '\\')) return true;
+    return false;
+}
+
+static std::string dirname_of(const char* path) {
+    if (!path || !*path) return {};
+    std::string s(path);
+    size_t pos = s.find_last_of("\\/");
+    if (pos == std::string::npos) return {};
+    return s.substr(0, pos);
+}
+
+static std::string resolve_sibling_path(const char* model_bin_path, const std::string& rel_or_abs) {
+    if (rel_or_abs.empty()) return rel_or_abs;
+    if (is_abs_path(rel_or_abs)) return rel_or_abs;
+    std::string dir = dirname_of(model_bin_path);
+    if (!dir.empty()) {
+        std::string cand = dir + "\\" + rel_or_abs;
+        if (file_exists_utf8(cand)) return cand;
+    }
+    return rel_or_abs;
+}
+
 bool MappedFile::open_readonly(const char* path, std::string& err) {
     close();
     std::wstring wp = utf8_to_wide(path);
@@ -302,7 +335,9 @@ bool ModelData::load(const char* model_bin_path, const char* vectors_path, const
     };
 
     // Map vectors
-    std::string vpath = (vectors_path && *vectors_path) ? vectors_path : root.at("vectors_path").s;
+    std::string vpath = (vectors_path && *vectors_path)
+        ? std::string(vectors_path)
+        : resolve_sibling_path(model_bin_path, root.at("vectors_path").s);
     vectors_data_offset = static_cast<size_t>(root.at("vectors_data_offset").as_i64());
     vectors_rows = static_cast<int32_t>(root.at("vectors_rows").as_i64());
     vectors_cols = static_cast<int32_t>(root.at("vectors_cols").as_i64());
@@ -315,7 +350,9 @@ bool ModelData::load(const char* model_bin_path, const char* vectors_path, const
     vectors = reinterpret_cast<const float*>(vectors_file.data + vectors_data_offset);
 
     // Map compact hash index
-    std::string ipath = (idx_path && *idx_path) ? idx_path : root.at("idx_path").s;
+    std::string ipath = (idx_path && *idx_path)
+        ? std::string(idx_path)
+        : resolve_sibling_path(model_bin_path, root.at("idx_path").s);
     idx_buckets = static_cast<uint32_t>(root.at("idx_buckets").as_i64());
     idx_keys_count = static_cast<uint32_t>(root.at("idx_keys").as_i64());
     if (!idx_file.open_readonly(ipath.c_str(), err)) return false;

@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import struct
 import sys
 from typing import Any
@@ -244,10 +245,20 @@ def _export_tokenizer_and_unicode(model_root: pathlib.Path, vocab) -> tuple[dict
     return tok_meta, symbols_by_str, base_norms, uni_meta
 
 
-def export_model(model_root: pathlib.Path, out_path: pathlib.Path, idx_path: pathlib.Path) -> None:
+def export_model(
+    model_root: pathlib.Path,
+    out_path: pathlib.Path,
+    idx_path: pathlib.Path,
+    vectors_out: pathlib.Path,
+) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     idx_path.parent.mkdir(parents=True, exist_ok=True)
+    vectors_out.parent.mkdir(parents=True, exist_ok=True)
     build_key2row_idx(model_root / "vocab" / "key2row", idx_path)
+
+    src_vectors = model_root / "vocab" / "vectors"
+    if not vectors_out.exists() or vectors_out.stat().st_size != src_vectors.stat().st_size:
+        shutil.copy2(src_vectors, vectors_out)
 
     # Load model directly (need full strings for lemmatizer lookup table keys & rule strings)
     nlp = spacy.load(str(model_root))
@@ -632,11 +643,11 @@ def export_model(model_root: pathlib.Path, out_path: pathlib.Path, idx_path: pat
     blob = bytearray()
     manifest: dict[str, Any] = {
         "format_version": FORMAT_VERSION,
-        "vectors_path": str(vectors_path),
+        "vectors_path": vectors_out.name,
         "vectors_data_offset": vectors_data_offset,
         "vectors_rows": 600_000,
         "vectors_cols": 200,
-        "idx_path": str(idx_path),
+        "idx_path": idx_path.name,
         "idx_keys": 4_087_446,
         "idx_buckets": 1 << 20,
         "tag_labels": tag_labels,
@@ -760,7 +771,8 @@ def export_model(model_root: pathlib.Path, out_path: pathlib.Path, idx_path: pat
         f"Exported {out_path} ({out_path.stat().st_size / 1e6:.2f} MB), "
         f"manifest={len(manifest_bytes)/1e3:.1f} KB, tensors={len(blob)/1e6:.2f} MB"
     )
-    print(f"Index: {idx_path} ({idx_path.stat().st_size / 1e6:.2f} MB)")
+    print(f"Index:   {idx_path} ({idx_path.stat().st_size / 1e6:.2f} MB)")
+    print(f"Vectors: {vectors_out} ({vectors_out.stat().st_size / 1e6:.2f} MB)")
 
 
 if __name__ == "__main__":
@@ -772,5 +784,11 @@ if __name__ == "__main__":
     )
     p.add_argument("--out", default=str(DATA_DIR / "sci_lg_native.bin"), help="Output model binary path")
     p.add_argument("--idx-out", default=str(DATA_DIR / "sci_lg_key2row.idx"), help="Output compact hash index path")
+    p.add_argument("--vectors-out", default=str(DATA_DIR / "sci_lg_vectors.bin"), help="Output portable static vectors path")
     args = p.parse_args()
-    export_model(resolve_model_dir(args.model_dir), pathlib.Path(args.out), pathlib.Path(args.idx_out))
+    export_model(
+        resolve_model_dir(args.model_dir),
+        pathlib.Path(args.out),
+        pathlib.Path(args.idx_out),
+        pathlib.Path(args.vectors_out),
+    )
