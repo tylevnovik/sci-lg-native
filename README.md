@@ -6,6 +6,135 @@
 
 ---
 
+## 快速使用指南
+
+### 0. 前置准备（只需做一次）
+
+准备好官方 `en_core_sci_lg 0.5.4`（需 Python + `spacy==3.7.5` 环境），导出本地二进制模型包和紧凑 Hash 索引：
+
+```powershell
+# 假设你的 spacy 3.7.5 环境与模型已就绪
+$modelDir = '<path-to-en_core_sci_lg-0.5.4>'   # 或设置环境变量 $env:SCI_LG_MODEL_DIR
+python tools\export_model.py --model-dir $modelDir
+# 产出：
+#   data\sci_lg_native.bin   (16.30 MB，权重 + 编译规则表)
+#   data\sci_lg_key2row.idx  (53.24 MB，4,087,446 键紧凑 CSR 索引)
+```
+
+> 仅在**需要运行 GPU 后端**时，才需要将 ROCm `bin` 目录加入 `PATH`（默认自动探测 `$env:ROCM_PATH\bin` 或 `C:\Program Files\AMD\ROCm\7.1\bin`）。只跑 CPU 后端（`CPU_FP32` / `CPU_INT8_*`）无需 GPU 驱动。
+
+### 1. 获取二进制（二选一）
+
+- **方式 A：直接下载 Release 预编译包（免编译）**
+  下载 [v0.1.0](https://github.com/tylevnovik/sci-lg-native/releases/tag/v0.1.0) 的 `sci-lg-native-v0.1.0-win-x64.zip` 解压即可（`python/sci_lg_native.py` 会自动查找根目录或 `build/` 下的 `sci_lg_cpu.dll`）。
+- **方式 B：从源码编译**
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File build.ps1
+  # 产出：build\sci_lg_cpu.dll、build\sci_lg_gpu.dll、build\sci_lg_bench.exe
+  ```
+
+### 2. 命令行直接试用
+
+```powershell
+# 完整管线（CPU FP32，与官方 spaCy 3.7.5 100.00% 一致）
+python python\sci_lg_native.py `
+  --model-dir $modelDir `
+  --backend cpu_fp32 `
+  --pipe full `
+  --text "Aspirin inhibits platelet aggregation."
+
+# 仅抽实体（RX 7900 XTX GPU 极速路径；无 GPU 可改为 --backend cpu_int8）
+python python\sci_lg_native.py `
+  --model-dir $modelDir `
+  --backend gpu_fp32 `
+  --pipe ner_only `
+  --json `
+  --text "EGFR mutations drive resistance in lung cancer."
+```
+
+### 3. Python 集成示例
+
+```python
+import sys
+sys.path.insert(0, "python")
+
+from sci_lg_native import (
+    BACKEND_CPU_FP32,
+    BACKEND_CPU_INT8_ALL,
+    BACKEND_GPU_FP32,
+    PIPE_FULL,
+    PIPE_NER_ONLY,
+    SciLgNativeEngine,
+)
+
+model_dir = r"<path-to-en_core_sci_lg-0.5.4>"
+
+with SciLgNativeEngine(
+    model_bin="data/sci_lg_native.bin",
+    idx_path="data/sci_lg_key2row.idx",
+    n_threads=8,
+    enable_gpu=True,                 # 无 AMD GPU 时设为 False
+    tokenizer_model_dir=model_dir,   # 仅加载 73.6 KB 官方分词器
+) as eng:
+    texts = [
+        "Aspirin inhibits platelet aggregation.",
+        "We trained a graph neural network for node classification on the Cora dataset.",
+    ]
+
+    # 示例 1：极速批量抽取 ENTITY 提及（有 GPU 自动走 GPU_FP32 纯 GPU 解码，否则走 CPU_INT8_ALL）
+    ents = eng.extract_entities(texts, pipeline=PIPE_NER_ONLY)
+    print("NER:", ents)
+
+    # 示例 2：完整标注（POS / TAG / MORPH / LEMMA / DEP / HEAD / SENT_START / ENTITIES）
+    docs = eng.annotate(texts, backend=BACKEND_CPU_FP32, pipeline=PIPE_FULL)
+    print("FULL tokens:", docs[0]["tokens"])
+
+    # 示例 3：高吞吐离线批处理（全层 AVX-512 VNNI INT8，无须校准数据）
+    out_arrays, timings = eng.run_texts(texts, backend=BACKEND_CPU_INT8_ALL, pipeline=PIPE_FULL)
+    print("Timings (ms):", timings, "tag_ids:", out_arrays["tag_ids"])
+```
+
+### 4. C / C++ 零 Python 集成示例
+
+引入 [include/sci_lg_api.h](include/sci_lg_api.h) 并链接 `build\sci_lg_cpu.lib`：
+
+```cpp
+#include "sci_lg_api.h"
+
+SciLgEngine* eng = sci_lg_create("data/sci_lg_native.bin", "", "data/sci_lg_key2row.idx", 8, 1);
+
+SciLgBatchInput in{};
+in.n_docs = n_docs;
+in.total_tokens = total_tokens;
+in.doc_offsets = offsets; // uint32_t[n_docs + 1]
+in.feats = feats;         // uint64_t[total_tokens * 6]: NORM,PREFIX,SUFFIX,SHAPE,SPACY,IS_SPACE
+in.orths = orths;         // uint64_t[total_tokens]
+in.lowers = lowers;       // uint64_t[total_tokens]
+
+SciLgBatchOutput out{};
+out.tag_ids = tags;       // 不需要的输出指针可置为 nullptr
+out.pos_ids = pos;
+out.heads = heads;
+out.dep_ids = deps;
+out.ent_iob = iob;        // 2=O, 3=B, 1=I
+
+SciLgTimings tm{};
+sci_lg_run_batch(eng, SCI_LG_BACKEND_CPU_INT8_ALL, SCI_LG_PIPE_FULL, &in, &out, &tm);
+sci_lg_destroy(eng);
+```
+
+### 5. 后端与管线选型速查表
+
+| 使用场景 | 推荐 `backend` | 推荐 `pipeline` | 说明 |
+|---|---|---|---|
+| **严格对齐官方 spaCy（无损）** | `BACKEND_CPU_FP32` | `PIPE_FULL` | `TAG/POS/MORPH/UAS/LAS/NER-F1` 全部 **100.00%** |
+| **大批量全管线（CPU 性价比最高）** | `BACKEND_CPU_INT8_ALL` | `PIPE_FULL` | 16T 达 **715k tok/s**（52.4×），NER-F1 仅掉 0.29% |
+| **极速纯实体抽取（有 AMD GPU）** | `BACKEND_GPU_FP32` | `PIPE_NER_ONLY` | 纯 GPU 解码 **7.59M tok/s**（202.5×），100.00% 无损 |
+| **极速纯实体抽取（仅 CPU）** | `BACKEND_CPU_INT8_ALL` | `PIPE_NER_ONLY` | 16T 达 **2.05M tok/s**（54.6×），NER-F1 99.71% |
+| **只需句法/词性/词形，不要实体** | `BACKEND_CPU_FP32` / `INT8_ALL` | `PIPE_SYNTAX` | 直接跳过独立的 NER 编码器 |
+
+---
+
 ## 一、硬件与工具链
 
 | 组件 | 规格 |
