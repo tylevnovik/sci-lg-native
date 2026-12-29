@@ -27,10 +27,12 @@ BACKEND_CPU_INT8_ALL = 1
 BACKEND_CPU_INT8_MIXED = 2
 BACKEND_GPU_FP32 = 3
 BACKEND_GPU_FP16 = 4
+BACKEND_CUDA_FP32 = 5
 
 PIPE_FULL = 0
 PIPE_NER_ONLY = 1
 PIPE_SYNTAX = 2
+PIPE_TAG_ONLY = 3
 
 _BACKEND_MAP = {
     "cpu_fp32": BACKEND_CPU_FP32,
@@ -39,12 +41,14 @@ _BACKEND_MAP = {
     "cpu_int8_mixed": BACKEND_CPU_INT8_MIXED,
     "gpu_fp32": BACKEND_GPU_FP32,
     "gpu_fp16": BACKEND_GPU_FP16,
+    "cuda_fp32": BACKEND_CUDA_FP32,
 }
 
 _PIPE_MAP = {
     "full": PIPE_FULL,
     "ner_only": PIPE_NER_ONLY,
     "syntax": PIPE_SYNTAX,
+    "tag_only": PIPE_TAG_ONLY,
 }
 
 
@@ -162,6 +166,10 @@ class SciLgNativeEngine:
         self.lib.sci_lg_destroy.argtypes = [c.c_void_p]
         self.lib.sci_lg_has_gpu.argtypes = [c.c_void_p]
         self.lib.sci_lg_has_gpu.restype = c.c_int32
+        self._cuda_probe = getattr(self.lib, "sci_lg_has_cuda", None)
+        if self._cuda_probe is not None:
+            self._cuda_probe.argtypes = [c.c_void_p]
+            self._cuda_probe.restype = c.c_int32
         self.lib.sci_lg_last_error.argtypes = [c.c_void_p]
         self.lib.sci_lg_last_error.restype = c.c_char_p
         self.lib.sci_lg_run_batch.argtypes = [
@@ -230,7 +238,13 @@ class SciLgNativeEngine:
 
     @property
     def has_gpu(self) -> bool:
+        """Whether the legacy ROCm GPU backends initialized."""
         return bool(self.lib.sci_lg_has_gpu(self.handle))
+
+    @property
+    def has_cuda(self) -> bool:
+        """Whether the optional NVIDIA backend initialized on this engine."""
+        return bool(self._cuda_probe and self._cuda_probe(self.handle))
 
     @property
     def last_error(self) -> str:
@@ -284,8 +298,18 @@ class SciLgNativeEngine:
         pipeline: int = PIPE_FULL,
         return_tokvecs: bool = False,
     ) -> tuple[dict[str, np.ndarray], dict[str, float]]:
-        n_docs = int(len(doc_offsets) - 1)
+        if self._cuda_probe is None and (backend == BACKEND_CUDA_FP32 or pipeline == PIPE_TAG_ONLY):
+            raise RuntimeError("Rebuild sci_lg_cpu.dll for CUDA or tag_only support")
+        # Validate before narrowing, so a large or fractional index cannot
+        # silently wrap into a different, valid-looking document boundary.
+        doc_offsets = np.asarray(doc_offsets)
+        if (doc_offsets.ndim != 1 or doc_offsets.size == 0 or doc_offsets.dtype.kind not in "iu" or
+                doc_offsets[0] != 0 or np.any(doc_offsets[1:] < doc_offsets[:-1])):
+            raise ValueError("doc_offsets must be nondecreasing integers starting at zero")
+        n_docs = len(doc_offsets) - 1
         total = int(doc_offsets[-1])
+        if total < 0 or total > np.iinfo(np.int32).max or n_docs > np.iinfo(np.int32).max:
+            raise ValueError("Batch exceeds the int32 API")
         doc_offsets = np.ascontiguousarray(doc_offsets, dtype=np.uint32)
         feats = np.ascontiguousarray(feats, dtype=np.uint64)
         orths = np.ascontiguousarray(orths, dtype=np.uint64)
@@ -295,15 +319,23 @@ class SciLgNativeEngine:
         if is_space is not None:
             is_space = np.ascontiguousarray(is_space, dtype=np.uint8)
 
-        tags = np.empty(total, dtype=np.int32)
-        pos = np.empty(total, dtype=np.int32)
-        morph = np.empty(total, dtype=np.int32)
-        heads = np.empty(total, dtype=np.int32)
-        deps = np.empty(total, dtype=np.int32)
-        sents = np.empty(total, dtype=np.int8)
-        iob = np.empty(total, dtype=np.uint8)
-        lems = np.empty(total, dtype=np.uint64)
-        tokvecs = np.empty((total, 96), dtype=np.float32) if return_tokvecs else None
+        if (feats.shape not in ((total, 6), (total * 6,)) or
+                orths.shape != (total,) or lowers.shape != (total,) or
+                (row_ids is not None and row_ids.shape != (total,)) or
+                (is_space is not None and is_space.shape != (total,))):
+            raise ValueError("Inconsistent offsets, token count or feature layout")
+
+        # Keep the raw output schema stable. Unused parser/NER buffers should
+        # never expose uninitialized memory in subset pipelines.
+        tags = np.zeros(total, dtype=np.int32)
+        pos = np.zeros(total, dtype=np.int32)
+        morph = np.zeros(total, dtype=np.int32)
+        heads = np.zeros(total, dtype=np.int32)
+        deps = np.zeros(total, dtype=np.int32)
+        sents = np.zeros(total, dtype=np.int8)
+        iob = np.zeros(total, dtype=np.uint8)
+        lems = np.zeros(total, dtype=np.uint64)
+        tokvecs = np.zeros((total, 96), dtype=np.float32) if return_tokvecs else None
 
         bi = _BatchInput(
             n_docs=n_docs,
@@ -405,7 +437,7 @@ class SciLgNativeEngine:
         pipeline: int = PIPE_FULL,
         include_lemmas: bool = True,
     ) -> list[dict[str, Any]]:
-        """Run full (or syntax/ner_only) pipeline and return structured Python dicts."""
+        """Run full, syntax, tag_only or ner_only and return structured Python dicts."""
         docs, offsets, feats, orths, lowers, is_space = self._tokenize_pack(texts)
         out, _ = self.run_arrays(
             offsets, feats, orths, lowers, None, is_space, backend=backend, pipeline=pipeline
@@ -421,18 +453,19 @@ class SciLgNativeEngine:
             for j, tok in enumerate(doc):
                 k = s + j
                 item: dict[str, Any] = {"text": tok.text}
-                if run_syntax:
+                if run_syntax or pipeline == PIPE_TAG_ONLY:
                     pid = int(out["pos_ids"][k])
                     tid = int(out["tag_ids"][k])
                     mid = int(out["morph_ids"][k])
-                    did = int(out["dep_ids"][k])
                     item["pos"] = self.pos_labels[pid] if 0 <= pid < len(self.pos_labels) else ""
                     item["tag"] = self.tag_labels[tid] if 0 <= tid < len(self.tag_labels) else ""
                     item["morph"] = self.morph_labels[mid] if 0 <= mid < len(self.morph_labels) else ""
-                    item["dep"] = self.dep_labels[did] if 0 <= did < len(self.dep_labels) else ""
-                    item["head"] = j + int(out["heads"][k])
-                    ss = int(out["sent_starts"][k])
-                    item["is_sent_start"] = True if ss == 1 else (False if ss == -1 else None)
+                    if run_syntax:
+                        did = int(out["dep_ids"][k])
+                        item["dep"] = self.dep_labels[did] if 0 <= did < len(self.dep_labels) else ""
+                        item["head"] = j + int(out["heads"][k])
+                        ss = int(out["sent_starts"][k])
+                        item["is_sent_start"] = True if ss == 1 else (False if ss == -1 else None)
                     if include_lemmas:
                         item["lemma"] = self.lemmatize(tok.text, pid, mid, int(out["lemma_hashes"][k]))
                 if run_ner:
@@ -448,6 +481,7 @@ def _main() -> None:
     p.add_argument("--model-dir", default=None, help="Path to extracted en_core_sci_lg-0.5.4 (or SCI_LG_MODEL_DIR)")
     p.add_argument("--model-bin", default=str(DATA_DIR / "sci_lg_native.bin"), help="Path to sci_lg_native.bin")
     p.add_argument("--idx", default=str(DATA_DIR / "sci_lg_key2row.idx"), help="Path to sci_lg_key2row.idx")
+    p.add_argument("--vectors", default="", help="Override the static vector file")
     p.add_argument("--dll-dir", default=None, help="Directory containing sci_lg_cpu.dll (auto-detected if omitted)")
     p.add_argument("--backend", default="cpu_fp32", choices=sorted(_BACKEND_MAP.keys()))
     p.add_argument("--pipe", default="full", choices=sorted(_PIPE_MAP.keys()))
@@ -458,11 +492,12 @@ def _main() -> None:
 
     backend = _BACKEND_MAP[args.backend]
     pipeline = _PIPE_MAP[args.pipe]
-    use_gpu = backend in (BACKEND_GPU_FP32, BACKEND_GPU_FP16)
+    use_gpu = backend in (BACKEND_GPU_FP32, BACKEND_GPU_FP16, BACKEND_CUDA_FP32)
     model_dir = _resolve_model_dir(args.model_dir)
 
     with SciLgNativeEngine(
         model_bin=args.model_bin,
+        vectors_path=args.vectors,
         idx_path=args.idx,
         n_threads=args.threads,
         enable_gpu=use_gpu,
@@ -480,7 +515,7 @@ def _main() -> None:
         print("Text:", d["text"])
         if pipeline in (PIPE_FULL, PIPE_NER_ONLY):
             print("Entities:", [(e["text"], e["label"], e["start_char"], e["end_char"]) for e in d["entities"]])
-        if pipeline in (PIPE_FULL, PIPE_SYNTAX):
+        if pipeline in (PIPE_FULL, PIPE_SYNTAX, PIPE_TAG_ONLY):
             print(f"{'TOKEN':<18} {'LEMMA':<18} {'POS':<7} {'TAG':<6} {'DEP':<12} {'HEAD':<5} {'IOB'}")
             for t in d["tokens"]:
                 print(

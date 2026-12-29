@@ -1,8 +1,11 @@
-# `sci-lg-native`：`en_core_sci_lg 0.5.4` 原生 C++ / AVX-512 / VNNI / ROCm HIP 推理引擎
+# `sci-lg-native` · 科学英语原生推理引擎
 
-面向 AMD Zen 4 CPU 与 RDNA 2/3/4 GPU 从零重写的 `en_core_sci_lg 0.5.4`（spaCy 3.7.5）高性能原生推理引擎，完整实现原生双分词器（`fast` C++20 FSM + `pcre2` PCRE2-JIT）、`tok2vec`、`tagger`、编译版 O(1) `attribute_ruler`、`lemmatizer`、`ArcEager` 依存句法分析（含 `deprojectivize` + `set_children_from_heads`）以及 `BiluoPushDown` NER。
+`en_core_sci_lg 0.5.4`（spaCy 3.7.5）的 Windows 原生 C++ 实现，支持 AVX-512 / VNNI、AMD ROCm HIP 和 NVIDIA CUDA FP32。完整实现原生双分词器（`fast` C++20 FSM + `pcre2` PCRE2-JIT）、`tok2vec`、`tagger`、编译版 O(1) `attribute_ruler`、`lemmatizer`、`ArcEager` 依存句法分析（含 `deprojectivize` + `set_children_from_heads`）以及 `BiluoPushDown` NER。
 
-> **v0.4.0 瘦身开箱即用完整包（~174 MB）**：Release 提供含全部运行权重/哈希索引/**预投影融合 INT8 词向量（120 MB）**/内置压测语料的瘦身完整包 `sci-lg-native-v0.4.0-win-x64-full.zip`（相比原版 505 MB 缩 **2.90×**，显存省 **4×**，推理更快且 `CPU/GPU_FP32 NER-F1 = 99.91%`），**无需 Python、无需 spaCy、无需配置 `PATH`，解压即用且默认即最快**；同时保留轻量纯二进制包 `sci-lg-native-v0.4.0-win-x64-bin.zip` 及原版 480 MB 无损 FP32 词向量导出与 `--vectors` 兼容。
+> **从 main 构建 NVIDIA 版本**　[CUDA 编译、用法、实测和回归测试](CUDA.md)
+> `--pipe tag_only` 只做词性标注和词形还原，适合批量处理科学文本。RTX 3090 的一次批量测试中，CPU FP32 与 CUDA FP32 输出逐字节一致，包含模型加载的整次耗时从 5.99 秒降到 3.51 秒。结果取五轮中位数，具体耗时受硬件和输入影响。
+>
+> **升级提示**　[v0.4.0 发布包](https://github.com/tylevnovik/sci-lg-native/releases/tag/v0.4.0) 仍提供原有的 CPU 和 ROCm 版本。CUDA、`tag_only` 和本次修复随源码提供。要用完整的词形修复，请重新运行 `tools/export_model.py`。
 
 ---
 
@@ -20,8 +23,9 @@
 - **方式 B：仅下载轻量二进制包 / 从源码编译**
   - 下载 `sci-lg-native-v0.4.0-win-x64-bin.zip`，或自行编译：
     ```powershell
-    powershell -ExecutionPolicy Bypass -File build.ps1
-    # 产出：build\sci_lg.exe、build\sci_lg_cpu.dll、build\sci_lg_gpu.dll、build\sci_lg_bench.exe
+    powershell -ExecutionPolicy Bypass -File build.ps1 -Backend Auto
+    # 可显式选择 CPU、ROCm 或 CUDA。各版本都生成 CLI、CPU DLL 和基准程序。
+    # CUDA 另生成 sci_lg_cuda.dll，ROCm 另生成 sci_lg_gpu.dll。
     ```
   - 然后用官方 `en_core_sci_lg 0.5.4`（Python + `spacy==3.7.5`）导出便携模型包到 `data\`（导出 manifest 仅存相对文件名，无本机路径）：
     ```powershell
@@ -31,25 +35,31 @@
     # 如需无损 FP32 词向量运行，传 --vectors data\sci_lg_vectors.bin 即可
     ```
 
-> **GPU 自动探测（免配 `PATH`）**：`sci_lg_cpu.dll` 启动时会自动扫描 `ROCM_PATH\bin`、`HIP_PATH\bin` 与 `C:\Program Files\AMD\ROCm\*\bin`（新版本优先）。装有 AMD ROCm 7.x + RDNA2/3/4 显卡时无需任何环境变量配置即可自动启用 GPU；无 AMD GPU 或未装 ROCm 时静默回退到 CPU。
+在仓库根目录用新版源码构建并导出模型后，可运行下面的示例。使用 v0.4.0 发布包时请从解压目录执行后面的通用示例。
 
-### 2. 零 Python 独立 CLI：`sci_lg.exe`（默认即最快 + 全参数可调）
+```powershell
+.\build\sci_lg.exe --info
+.\build\sci_lg.exe --backend cuda_fp32 --pipe tag_only --vectors data\sci_lg_vectors.bin "These bases were acidic."
+```
 
-**默认值策略（无需记一堆参数，直接跑就是最优速度）**：
+### 2. 独立 CLI `sci_lg.exe`
+
+**源码版默认设置**
+
 - `--threads auto`：自动使用全部逻辑 CPU 核心（如 7800X3D 自动 16T）
 - `--tokenizer fast`：默认 **路线 B（纯 C++20 科研 FSM）**，冷态未见词比 `pcre2` 快 **~1.9×**，254/254 完全一致
-- `--backend auto`：`--pipe ner_only` 且检测到 AMD GPU 时自动选 **`gpu_fp32`**（6.30M tok/s 无损），否则选 **`cpu_int8`**；`--pipe full/syntax` 默认选 **`cpu_int8`**（760k tok/s，比 GPU FULL 更快）
+- `--backend auto` 根据管线选择后端。`tag_only` 优先用可用的 `cuda_fp32`，`ner_only` 优先用可用的 ROCm `gpu_fp32`，其余情形选 `cpu_int8`。要在 `full`、`syntax` 或 `ner_only` 使用 NVIDIA GPU，请显式加 `--backend cuda_fp32`。
 - `--batch-size 2048`：大文件/管道自动分块流式推理，稳住内存与显存
 - `--format auto`：命令行单句/多句默认 `table`，批处理文件/管道默认 `jsonl`
 
 ```powershell
-# 1) 环境自检（模型路径、AVX-512/VNNI、AMD GPU 状态、默认最快配置）
+# 1) 环境自检（模型路径、AVX-512/VNNI、ROCm 与 CUDA 状态、默认配置）
 .\sci_lg.exe --info
 
 # 2) 单句直接跑（支持位置参数与科研 Unicode 字符）
 .\sci_lg.exe "10 μg/mL IL-1β ± 0.5 inhibits EGFR signaling."
 
-# 3) 一键无损对齐官方 spaCy FP32（等价 --tokenizer pcre2 --backend cpu_fp32）
+# 3) PCRE2 和 CPU FP32 预设。原始 FP32 词向量需另外指定 --vectors
 .\sci_lg.exe --exact "Aspirin inhibits platelet aggregation."
 
 # 4) 仅抽实体（有 AMD ROCm GPU 自动走 gpu_fp32 极速通道，否则自动走 cpu_int8）
@@ -106,15 +116,15 @@ Get-Content .\abstracts.txt -Encoding UTF8 | `
 | `--batch-size <N>` | `2048` | 流式批大小（`0` 表示整批不分块） |
 | `-o, --output <path>` | `stdout` | 直写无 BOM UTF-8 文件（1 MB 缓冲） |
 | `--format <fmt>` | `auto` | `auto` / `table` / `json` / `jsonl` / `ents` / `tsv` |
-| `--pipe <mode>` | `full` | `full` / `ner_only` / `syntax` |
-| `--backend <mode>` | `auto` | `auto` / `cpu_int8` / `cpu_int8_mixed` / `cpu_fp32` / `gpu_fp32` / `gpu_fp16` |
+| `--pipe <mode>` | `full` | `full` / `ner_only` / `syntax` / `tag_only` |
+| `--backend <mode>` | `auto` | `auto` / `cpu_int8` / `cpu_int8_mixed` / `cpu_fp32` / `gpu_fp32` / `gpu_fp16` / `cuda_fp32` |
 | `--tokenizer <mode>` | `fast` | `fast`（路线 B FSM）/ `pcre2`（路线 A PCRE2-JIT） |
-| `--exact` | 关 | 一键无损对齐官方 spaCy（`--tokenizer pcre2 --backend cpu_fp32`） |
+| `--exact` | 关 | `--tokenizer pcre2 --backend cpu_fp32`，保留当前词向量文件 |
 | `--threads <N\|auto>` | `auto` | 工作线程数（默认自动用满逻辑核） |
 | `--cache` / `--no-cache` | 开 | 开启/关闭每线程分词缓存 |
 | `--no-gpu` | 关 | 禁用 GPU 探测与初始化 |
 | `--model` / `--idx` / `--vectors` | 自动探测 | 覆盖模型文件（也支持环境变量 `SCI_LG_MODEL` / `SCI_LG_IDX` / `SCI_LG_VECTORS`） |
-| `--info` | — | 打印路径、CPU AVX-512/VNNI、GPU 状态与默认最优配置 |
+| `--info` | — | 打印路径、CPU AVX-512/VNNI、GPU 状态与默认配置 |
 | `--bench` / `--bench-texts` / `--bench-all` / `--reps` | — | 一键复现分词 + E2E + 纯推理峰值基准 |
 | `--stats` / `-q, --quiet` | — | 强制打印 / 静默批处理吞吐摘要（输出到 `stderr`） |
 
@@ -139,7 +149,7 @@ with SciLgNativeEngine(
     model_bin="data/sci_lg_native.bin",
     idx_path="data/sci_lg_key2row.idx",
     n_threads=8,
-    enable_gpu=True,                 # 无 AMD GPU 时设为 False
+    enable_gpu=True,                 # 仅使用 CPU 时可设为 False
     tokenizer_model_dir=model_dir,   # 仅加载 73.6 KB 官方分词器
 ) as eng:
     texts = [
@@ -147,7 +157,7 @@ with SciLgNativeEngine(
         "We trained a graph neural network for node classification on the Cora dataset.",
     ]
 
-    # 示例 1：极速批量抽取 ENTITY 提及（有 GPU 自动走 GPU_FP32 纯 GPU 解码，否则走 CPU_INT8_ALL）
+    # 示例 1：极速批量抽取 ENTITY 提及（有 ROCm 时默认 GPU_FP32，否则 CPU_INT8_ALL）
     ents = eng.extract_entities(texts, pipeline=PIPE_NER_ONLY)
     print("NER:", ents)
 
@@ -193,7 +203,9 @@ sci_lg_destroy(eng);
 
 | 使用场景 | 推荐 `backend` | 推荐 `pipeline` | 说明 |
 |---|---|---|---|
-| **严格对齐官方 spaCy（无损）** | `BACKEND_CPU_FP32` | `PIPE_FULL` | `TAG/POS/MORPH/UAS/LAS/NER-F1` 全部 **100.00%** |
+| **批量词性和词形** | `BACKEND_CUDA_FP32` / `BACKEND_CPU_FP32` | `PIPE_TAG_ONLY` | 跳过依存句法和实体识别 |
+| **NVIDIA 加速编码** | `BACKEND_CUDA_FP32` | `PIPE_FULL` / `PIPE_SYNTAX` / `PIPE_NER_ONLY` | 由 CPU 完成句法或实体解码 |
+| **对照官方 spaCy 的固定校验集** | `BACKEND_CPU_FP32` | `PIPE_FULL` | `TAG/POS/MORPH/UAS/LAS/NER-F1` 全部 **100.00%** |
 | **大批量全管线（CPU 性价比最高）** | `BACKEND_CPU_INT8_ALL` | `PIPE_FULL` | 16T 达 **715k tok/s**（52.4×），NER-F1 仅掉 0.29% |
 | **极速纯实体抽取（有 AMD GPU）** | `BACKEND_GPU_FP32` | `PIPE_NER_ONLY` | 纯 GPU 解码 **7.59M tok/s**（202.5×），100.00% 无损 |
 | **极速纯实体抽取（仅 CPU）** | `BACKEND_CPU_INT8_ALL` | `PIPE_NER_ONLY` | 16T 达 **2.05M tok/s**（54.6×），NER-F1 99.71% |
@@ -202,6 +214,8 @@ sci_lg_destroy(eng);
 ---
 
 ## 一、硬件与工具链
+
+以下 AMD 配置对应原有性能表。NVIDIA 的构建要求与独立测量见 [CUDA 说明](CUDA.md)。
 
 | 组件 | 规格 |
 |---|---|
@@ -226,6 +240,7 @@ sci-lg-native/
 │   └── eval_results.json          # 校验与 L4 精度实测 JSON
 ├── include/
 │   ├── sci_lg_api.h               # 稳定 C ABI
+│   ├── sci_lg_cuda.h              # NVIDIA CUDA 内部插件接口
 │   ├── sci_lg_gpu.h               # ROCm HIP GPU 后端 C ABI
 │   ├── sci_lg_model.hpp           # mmap 模型/向量/CSR 索引与 FP32/INT8 打包结构
 │   ├── sci_lg_kernels.hpp         # AVX-512 FP32 / VNNI INT8 GEMM、融合 Maxout+LN+Residual、Arena
@@ -235,6 +250,7 @@ sci-lg-native/
 │   ├── sci_lg_kernels.cpp         # MurmurHash3 + 6x32 FP32 微内核 + dpbusd INT8 微内核 + 算子融合
 │   ├── sci_lg_transitions.cpp     # 编译版 O(L) AR + 完整 ArcEager/deproj + BiluoPushDown + Lemmatizer
 │   ├── sci_lg_engine.cpp          # 常驻线程池 + 每线程 Arena + 动态加载 GPU DLL
+│   ├── sci_lg_cuda.cu             # CUDA FP32 编码器与词性分类器
 │   ├── sci_lg_gpu.hip             # RX 7900 XTX ROCm 7.1 HIP + rocBLAS + 纯 GPU BILUO 解码核
 │   └── sci_lg_bench.cpp           # 零 Python 独立原生基准程序
 ├── python/
@@ -242,6 +258,7 @@ sci-lg-native/
 └── tools/
     ├── export_model.py            # 从官方 0.5.4 导出 sci_lg_native.bin
     ├── build_corpus.py            # 生成高多样性科研校验与基准语料
+    ├── test_native.py             # 长文、词形、Unicode、管线和 CUDA 一致性测试
     └── eval_and_bench.py          # 全量一致性校验 + L4 精度评测 + E2E/基线对比
 ```
 
@@ -350,7 +367,7 @@ flowchart LR
 - **零 Python 原生端到端（`sci_lg.exe`，原始 UTF-8 文本 → 最终标注，72,677 tokens）**：
   - `16T fast + GPU_FP32 NER_ONLY`：**11.53 ms → `6,300,673 tok/s`（630 万 tok/s，比 Python 端到端快 8.4×，比官方 spaCy `NER bs=32` 快 `168.2×`）**。
   - `16T pcre2 + CPU_INT8_ALL FULL`：**95.58 ms → `760,417 tok/s`（76.0 万 tok/s，比官方 spaCy `FULL bs=32` 快 `55.7×`）**。
-  - 提示：遇到仓库未覆盖的极端生僻 Unicode 正则边界时，优先用默认 `pcre2`（PCRE2 精确执行官方原正则）；追求冷态极致速度选 `fast`。
+  - 提示：遇到仓库未覆盖的极端生僻 Unicode 正则边界时，优先选 `pcre2`（PCRE2 精确执行官方原正则）；追求冷态极致速度选 `fast`。
 
 ### 5.5 三个关键硬件洞察
 
@@ -389,7 +406,7 @@ $modelDir = '<path-to-en_core_sci_lg-0.5.4>'
 & $py tools\build_corpus.py --model-dir $modelDir
 
 # 2. 编译 CPU (AVX-512 + VNNI) + GPU (ROCm 7.1 gfx1100) + Bench
-powershell -ExecutionPolicy Bypass -File build.ps1
+powershell -ExecutionPolicy Bypass -File build.ps1 -Backend ROCm
 
 # 3. 运行一致性校验、L4 精度评测、Python 端到端基准及零 Python 原生基准
 $env:PATH = "$env:ROCM_PATH\bin;C:\Program Files\AMD\ROCm\7.1\bin;$env:PATH"

@@ -142,11 +142,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Failed to create engine\n");
             std::exit(1);
         }
-        const char* bnames[] = {"CPU_FP32", "CPU_INT8_ALL", "CPU_INT8_MIXED", "GPU_FP32", "GPU_FP16"};
-        const char* pnames[] = {"FULL", "NER_ONLY"};
-        const int32_t pipes[] = {SCI_LG_PIPE_FULL, SCI_LG_PIPE_NER_ONLY};
+        const char* bnames[] = {"CPU_FP32", "CPU_INT8_ALL", "CPU_INT8_MIXED", "GPU_FP32", "GPU_FP16", "CUDA_FP32"};
+        const char* pnames[] = {"FULL", "NER_ONLY", "TAG_ONLY"};
+        const int32_t pipes[] = {SCI_LG_PIPE_FULL, SCI_LG_PIPE_NER_ONLY, SCI_LG_PIPE_TAG_ONLY};
+        std::vector<int32_t> gpu_backends;
+        if (sci_lg_has_gpu(eng)) gpu_backends = {SCI_LG_BACKEND_GPU_FP32, SCI_LG_BACKEND_GPU_FP16};
+        if (sci_lg_has_cuda(eng)) gpu_backends.push_back(SCI_LG_BACKEND_CUDA_FP32);
 
-        for (int32_t pi = 0; pi < 2; ++pi) {
+        for (int32_t pi = 0; pi < 3; ++pi) {
             for (int32_t be : {0, 1, 2}) {
                 SciLgTimings agg{};
                 double ms = run_timed(eng, c, be, pipes[pi], c.n_docs, 5, agg);
@@ -154,8 +157,8 @@ int main(int argc, char** argv) {
                 std::printf("  [%dT] %-14s %-8s bs=%4d : %7.2f ms | %10.0f tok/s (dense=%.1f, trans=%.1f)\n",
                             n_threads, bnames[be], pnames[pi], c.n_docs, ms, tps, agg.dense_ms, agg.transition_ms);
             }
-            if (try_gpu && sci_lg_has_gpu(eng)) {
-                for (int32_t be : {3, 4}) {
+            if (try_gpu) {
+                for (int32_t be : gpu_backends) {
                     for (int32_t bs : {128, 512, 2048}) {
                         SciLgTimings agg{};
                         double ms = run_timed(eng, c, be, pipes[pi], bs, 5, agg);
@@ -166,7 +169,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (try_gpu && !sci_lg_has_gpu(eng)) {
+        if (try_gpu && gpu_backends.empty()) {
             std::printf("  [GPU unavailable] %s\n", sci_lg_last_error(eng));
         }
         sci_lg_destroy(eng);

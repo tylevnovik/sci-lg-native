@@ -23,6 +23,7 @@ enum SciLgBackend {
     SCI_LG_BACKEND_CPU_INT8_MIXED = 2,
     SCI_LG_BACKEND_GPU_FP32       = 3,
     SCI_LG_BACKEND_GPU_FP16       = 4,
+    SCI_LG_BACKEND_CUDA_FP32      = 5,  // NVIDIA tok2vec + tagger, CPU decoding
 };
 
 // Pipeline subsets
@@ -30,6 +31,7 @@ enum SciLgPipeline {
     SCI_LG_PIPE_FULL     = 0,  // tok2vec + tagger + attribute_ruler + lemmatizer + parser + ner
     SCI_LG_PIPE_NER_ONLY = 1,  // ner only (uses independent tok2vec)
     SCI_LG_PIPE_SYNTAX   = 2,  // tok2vec + tagger + attribute_ruler + lemmatizer + parser
+    SCI_LG_PIPE_TAG_ONLY = 3,  // tag, POS, morph and lemma without parser or NER
 };
 
 // Batch input view (zero-copy from caller)
@@ -76,7 +78,9 @@ SCI_LG_API SciLgEngine* sci_lg_create(
 
 SCI_LG_API void sci_lg_destroy(SciLgEngine* engine);
 
+// The original GPU backends (gpu_fp32 / gpu_fp16) are ROCm. Probe CUDA separately.
 SCI_LG_API int32_t sci_lg_has_gpu(const SciLgEngine* engine);
+SCI_LG_API int32_t sci_lg_has_cuda(const SciLgEngine* engine);
 
 SCI_LG_API int32_t sci_lg_run_batch(
     SciLgEngine*            engine,
@@ -87,7 +91,8 @@ SCI_LG_API int32_t sci_lg_run_batch(
     SciLgTimings*           timings
 );
 
-// Fast lemma string lookup for tokens where rule-based lemma is produced natively
+// Resolve an attribute-ruler hash when present, otherwise run lexical rules.
+// An unrecognized nonzero hash returns an empty string.
 // Returns required byte length (excluding null terminator); writes truncated string if cap > 0.
 SCI_LG_API int32_t sci_lg_lemmatize_token(
     SciLgEngine* engine,

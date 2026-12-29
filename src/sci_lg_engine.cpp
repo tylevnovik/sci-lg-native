@@ -3,6 +3,7 @@
 
 #define SCI_LG_BUILD_DLL
 #include "sci_lg_api.h"
+#include "sci_lg_cuda.h"
 #include "sci_lg_gpu.h"
 #include "sci_lg_kernels.hpp"
 #include "sci_lg_model.hpp"
@@ -173,6 +174,116 @@ private:
     const std::function<void(int32_t, TokenizerScratch&)>* tok_fn_ = nullptr;
 };
 
+static SciLgGpuWeights gpu_weights(const ModelData& m) {
+    SciLgGpuWeights gw{};
+    for (int i = 0; i < 6; ++i) {
+        gw.t2v_emb[i]       = m.t2v_main.tables[i].E;
+        gw.t2v_emb_rows[i]  = m.t2v_main.tables[i].rows;
+        gw.t2v_emb_cols[i]  = m.t2v_main.tables[i].col;
+        gw.t2v_emb_seeds[i] = m.t2v_main.tables[i].seed;
+    }
+    gw.t2v_static_w       = m.t2v_main.static_w_f32.W_raw;
+    gw.t2v_embed_maxout_w = m.t2v_main.embed_maxout_f32.W_raw;
+    gw.t2v_embed_maxout_b = m.t2v_main.embed_maxout_f32.b;
+    gw.t2v_embed_ln_g     = m.t2v_main.embed_ln_g;
+    gw.t2v_embed_ln_b     = m.t2v_main.embed_ln_b;
+    for (int i = 0; i < 4; ++i) {
+        gw.t2v_cnn_w[i]    = m.t2v_main.cnn_f32[i].W_raw;
+        gw.t2v_cnn_b[i]    = m.t2v_main.cnn_f32[i].b;
+        gw.t2v_cnn_ln_g[i] = m.t2v_main.cnn_ln_g[i];
+        gw.t2v_cnn_ln_b[i] = m.t2v_main.cnn_ln_b[i];
+    }
+    gw.tagger_w     = m.tagger_f32.W_raw;
+    gw.tagger_b     = m.tagger_f32.b;
+    gw.parser_t2v_w = m.parser_t2v_f32.W_raw;
+    gw.parser_t2v_b = m.parser_t2v_f32.b;
+    gw.parser_pre_w = m.parser_pre_f32.W_raw;
+
+    for (int i = 0; i < 4; ++i) {
+        gw.ner_t2v_emb[i]       = m.t2v_ner.tables[i].E;
+        gw.ner_t2v_emb_rows[i]  = m.t2v_ner.tables[i].rows;
+        gw.ner_t2v_emb_cols[i]  = m.t2v_ner.tables[i].col;
+        gw.ner_t2v_emb_seeds[i] = m.t2v_ner.tables[i].seed;
+    }
+    gw.ner_t2v_static_w       = m.t2v_ner.static_w_f32.W_raw;
+    gw.ner_t2v_embed_maxout_w = m.t2v_ner.embed_maxout_f32.W_raw;
+    gw.ner_t2v_embed_maxout_b = m.t2v_ner.embed_maxout_f32.b;
+    gw.ner_t2v_embed_ln_g     = m.t2v_ner.embed_ln_g;
+    gw.ner_t2v_embed_ln_b     = m.t2v_ner.embed_ln_b;
+    for (int i = 0; i < 4; ++i) {
+        gw.ner_t2v_cnn_w[i]    = m.t2v_ner.cnn_f32[i].W_raw;
+        gw.ner_t2v_cnn_b[i]    = m.t2v_ner.cnn_f32[i].b;
+        gw.ner_t2v_cnn_ln_g[i] = m.t2v_ner.cnn_ln_g[i];
+        gw.ner_t2v_cnn_ln_b[i] = m.t2v_ner.cnn_ln_b[i];
+    }
+    gw.ner_t2v_w   = m.ner_t2v_f32.W_raw;
+    gw.ner_t2v_b   = m.ner_t2v_f32.b;
+    gw.ner_pre_w   = m.ner_pre_f32.W_raw;
+    gw.ner_pre_b   = m.ner_pre_b;
+    gw.ner_pre_pad = m.ner_pre_pad;
+    gw.ner_up_w    = m.ner_up_f32.W_raw;
+    gw.ner_up_b    = m.ner_up_f32.b;
+    gw.vectors         = m.vectors;
+    gw.vectors_rows    = m.vectors_rows;
+    gw.vectors_cols    = m.vectors_cols;
+    gw.vectors_proj_i8 = m.vectors_proj_i8 ? 1 : 0;
+    gw.vectors_main_q  = m.vectors_main_q;
+    gw.vectors_main_s  = m.vectors_main_s;
+    gw.vectors_ner_q   = m.vectors_ner_q;
+    gw.vectors_ner_s   = m.vectors_ner_s;
+    return gw;
+}
+
+struct CudaBindings {
+    HMODULE dll = nullptr;
+    SciLgCudaCtx* ctx = nullptr;
+    decltype(&sci_lg_cuda_destroy) destroy = nullptr;
+    decltype(&sci_lg_cuda_encode) encode = nullptr;
+
+    ~CudaBindings() {
+        if (ctx) destroy(ctx);
+        if (dll) FreeLibrary(dll);
+    }
+
+    bool init(const ModelData& model, std::string& err) {
+        // Only accept the companion next to this CPU library. No PATH changes
+        // or toolkit DLLs are needed when the CUDA runtime is statically linked.
+        HMODULE self = nullptr;
+        std::wstring path(32768, L'\0');
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&sci_lg_create), &self)) {
+            err = "Cannot locate sci_lg_cpu.dll";
+            return false;
+        }
+        DWORD len = GetModuleFileNameW(self, path.data(), static_cast<DWORD>(path.size()));
+        if (!len || len >= path.size()) { err = "Invalid CPU DLL path"; return false; }
+        path.resize(len);
+        const auto slash = path.find_last_of(L"\\/");
+        if (slash == std::wstring::npos) { err = "Missing CPU DLL directory"; return false; }
+        path.resize(slash + 1);
+        path += L"sci_lg_cuda.dll";
+        dll = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                                                   LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!dll) {
+            err = "Cannot load sci_lg_cuda.dll (error " + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        const auto create = reinterpret_cast<decltype(&sci_lg_cuda_create)>(GetProcAddress(dll, "sci_lg_cuda_create"));
+        destroy = reinterpret_cast<decltype(destroy)>(GetProcAddress(dll, "sci_lg_cuda_destroy"));
+        encode = reinterpret_cast<decltype(encode)>(GetProcAddress(dll, "sci_lg_cuda_encode"));
+        if (!create || !destroy || !encode) {
+            err = "Incompatible sci_lg_cuda.dll";
+            return false;
+        }
+        auto weights = gpu_weights(model);
+        char msg[512]{};
+        ctx = create(&weights, msg, sizeof(msg));
+        if (!ctx) err = msg;
+        return ctx != nullptr;
+    }
+};
+
 // Dynamic GPU DLL loader
 struct GpuBindings {
     HMODULE dll = nullptr;
@@ -271,63 +382,7 @@ struct GpuBindings {
             return false;
         }
 
-        SciLgGpuWeights gw{};
-        for (int i = 0; i < 6; ++i) {
-            gw.t2v_emb[i]       = m.t2v_main.tables[i].E;
-            gw.t2v_emb_rows[i]  = m.t2v_main.tables[i].rows;
-            gw.t2v_emb_cols[i]  = m.t2v_main.tables[i].col;
-            gw.t2v_emb_seeds[i] = m.t2v_main.tables[i].seed;
-        }
-        gw.t2v_static_w       = m.t2v_main.static_w_f32.W_raw;
-        gw.t2v_embed_maxout_w = m.t2v_main.embed_maxout_f32.W_raw;
-        gw.t2v_embed_maxout_b = m.t2v_main.embed_maxout_f32.b;
-        gw.t2v_embed_ln_g     = m.t2v_main.embed_ln_g;
-        gw.t2v_embed_ln_b     = m.t2v_main.embed_ln_b;
-        for (int i = 0; i < 4; ++i) {
-            gw.t2v_cnn_w[i]    = m.t2v_main.cnn_f32[i].W_raw;
-            gw.t2v_cnn_b[i]    = m.t2v_main.cnn_f32[i].b;
-            gw.t2v_cnn_ln_g[i] = m.t2v_main.cnn_ln_g[i];
-            gw.t2v_cnn_ln_b[i] = m.t2v_main.cnn_ln_b[i];
-        }
-        gw.tagger_w     = m.tagger_f32.W_raw;
-        gw.tagger_b     = m.tagger_f32.b;
-        gw.parser_t2v_w = m.parser_t2v_f32.W_raw;
-        gw.parser_t2v_b = m.parser_t2v_f32.b;
-        gw.parser_pre_w = m.parser_pre_f32.W_raw;
-
-        for (int i = 0; i < 4; ++i) {
-            gw.ner_t2v_emb[i]       = m.t2v_ner.tables[i].E;
-            gw.ner_t2v_emb_rows[i]  = m.t2v_ner.tables[i].rows;
-            gw.ner_t2v_emb_cols[i]  = m.t2v_ner.tables[i].col;
-            gw.ner_t2v_emb_seeds[i] = m.t2v_ner.tables[i].seed;
-        }
-        gw.ner_t2v_static_w       = m.t2v_ner.static_w_f32.W_raw;
-        gw.ner_t2v_embed_maxout_w = m.t2v_ner.embed_maxout_f32.W_raw;
-        gw.ner_t2v_embed_maxout_b = m.t2v_ner.embed_maxout_f32.b;
-        gw.ner_t2v_embed_ln_g     = m.t2v_ner.embed_ln_g;
-        gw.ner_t2v_embed_ln_b     = m.t2v_ner.embed_ln_b;
-        for (int i = 0; i < 4; ++i) {
-            gw.ner_t2v_cnn_w[i]    = m.t2v_ner.cnn_f32[i].W_raw;
-            gw.ner_t2v_cnn_b[i]    = m.t2v_ner.cnn_f32[i].b;
-            gw.ner_t2v_cnn_ln_g[i] = m.t2v_ner.cnn_ln_g[i];
-            gw.ner_t2v_cnn_ln_b[i] = m.t2v_ner.cnn_ln_b[i];
-        }
-        gw.ner_t2v_w   = m.ner_t2v_f32.W_raw;
-        gw.ner_t2v_b   = m.ner_t2v_f32.b;
-        gw.ner_pre_w   = m.ner_pre_f32.W_raw;
-        gw.ner_pre_b   = m.ner_pre_b;
-        gw.ner_pre_pad = m.ner_pre_pad;
-        gw.ner_up_w    = m.ner_up_f32.W_raw;
-        gw.ner_up_b    = m.ner_up_f32.b;
-        gw.vectors         = m.vectors;
-        gw.vectors_rows    = m.vectors_rows;
-        gw.vectors_cols    = m.vectors_cols;
-        gw.vectors_proj_i8 = m.vectors_proj_i8 ? 1 : 0;
-        gw.vectors_main_q  = m.vectors_main_q;
-        gw.vectors_main_s  = m.vectors_main_s;
-        gw.vectors_ner_q   = m.vectors_ner_q;
-        gw.vectors_ner_s   = m.vectors_ner_s;
-
+        const auto gw = gpu_weights(m);
         char ebuf[512]{};
         ctx = create_fn(&gw, ebuf, sizeof(ebuf));
         if (!ctx) {
@@ -344,6 +399,8 @@ struct SciLgEngine {
     scilg::ModelData model;
     std::unique_ptr<scilg::ThreadPool> pool;
     std::unique_ptr<scilg::GpuBindings> gpu;
+    std::unique_ptr<scilg::CudaBindings> cuda;
+    std::string cuda_error = "GPU initialization disabled";
     std::unique_ptr<scilg::Pcre2RegexSet, void(*)(scilg::Pcre2RegexSet*)> pcre2_rx{nullptr, scilg::destroy_pcre2_regex_set};
     // Reusable GPU staging buffers (avoids 1.2 GB std::vector zero-fill per call!)
     scilg::ScratchArena gpu_pcache_buf;
@@ -390,11 +447,11 @@ SCI_LG_API SciLgEngine* sci_lg_create(
     if (enable_gpu) {
         auto g = std::make_unique<scilg::GpuBindings>();
         std::string gerr;
-        if (g->init(eng->model, gerr)) {
-            eng->gpu = std::move(g);
-        } else {
-            eng->last_error = gerr;
-        }
+        if (g->init(eng->model, gerr)) eng->gpu = std::move(g);
+        auto cuda = std::make_unique<scilg::CudaBindings>();
+        eng->cuda_error.clear();
+        if (cuda->init(eng->model, eng->cuda_error)) eng->cuda = std::move(cuda);
+        if (!eng->gpu && !eng->cuda) eng->last_error = gerr + " / " + eng->cuda_error;
     }
     return eng;
 }
@@ -405,6 +462,10 @@ SCI_LG_API void sci_lg_destroy(SciLgEngine* engine) {
 
 SCI_LG_API int32_t sci_lg_has_gpu(const SciLgEngine* engine) {
     return (engine && engine->gpu && engine->gpu->ctx) ? 1 : 0;
+}
+
+SCI_LG_API int32_t sci_lg_has_cuda(const SciLgEngine* engine) {
+    return (engine && engine->cuda && engine->cuda->ctx) ? 1 : 0;
 }
 
 SCI_LG_API int32_t sci_lg_has_tokenizer(const SciLgEngine* engine) {
@@ -473,6 +534,10 @@ SCI_LG_API int32_t sci_lg_run_texts(
 ) {
     if (!engine || !out_res || !engine->model.tok.loaded || n_docs < 0) return -1;
     std::memset(out_res, 0, sizeof(*out_res));
+    if (backend == SCI_LG_BACKEND_CUDA_FP32 && !engine->cuda) {
+        engine->last_error = engine->cuda_error;
+        return -2;
+    }
     out_res->n_docs = n_docs;
     if (n_docs == 0) {
         out_res->doc_offsets = new uint32_t[1]{0};
@@ -625,12 +690,30 @@ SCI_LG_API int32_t sci_lg_run_batch(
     const double t_start = scilg::now_ms();
     const int32_t n_docs = in->n_docs;
     const int32_t total  = in->total_tokens;
-    if (n_docs <= 0 || total <= 0) {
+    if (backend < SCI_LG_BACKEND_CPU_FP32 || backend > SCI_LG_BACKEND_CUDA_FP32 ||
+        pipeline < SCI_LG_PIPE_FULL || pipeline > SCI_LG_PIPE_TAG_ONLY) {
+        engine->last_error = "Unknown backend or pipeline";
+        return -1;
+    }
+    const bool use_cuda = (backend == SCI_LG_BACKEND_CUDA_FP32);
+    if (use_cuda && !engine->cuda) {
+        engine->last_error = engine->cuda_error;
+        return -2;
+    }
+    if (n_docs < 0 || total < 0 || (total > 0 && (n_docs == 0 || !in->doc_offsets || !in->feats ||
+        (!in->row_ids && !in->orths) || (!in->lowers && pipeline != SCI_LG_PIPE_NER_ONLY) ||
+        in->doc_offsets[0] || in->doc_offsets[n_docs] != static_cast<uint32_t>(total) ||
+        !std::is_sorted(in->doc_offsets, in->doc_offsets + size_t(n_docs) + 1)))) {
+        engine->last_error = "Invalid batch offsets or missing features";
+        return -1;
+    }
+    if (total == 0) {
         if (timings) *timings = {};
         return 0;
     }
 
-    const bool run_main   = (pipeline == SCI_LG_PIPE_FULL || pipeline == SCI_LG_PIPE_SYNTAX);
+    const bool run_main   = (pipeline == SCI_LG_PIPE_FULL || pipeline == SCI_LG_PIPE_SYNTAX ||
+                             pipeline == SCI_LG_PIPE_TAG_ONLY);
     const bool run_parser = (pipeline == SCI_LG_PIPE_FULL || pipeline == SCI_LG_PIPE_SYNTAX);
     const bool run_ner    = (pipeline == SCI_LG_PIPE_FULL || pipeline == SCI_LG_PIPE_NER_ONLY);
 
@@ -703,10 +786,10 @@ SCI_LG_API int32_t sci_lg_run_batch(
         }
 
         const double t_trans0 = scilg::now_ms();
-        if (run_parser) {
-            if (!out->heads) { tmp_heads.resize(total); }
-            if (!out->dep_ids) { tmp_deps.resize(total); }
-            if (!out->sent_starts) { tmp_sents.resize(total); }
+        if (run_main) {
+            if (!out->heads && run_parser) { tmp_heads.resize(total); }
+            if (!out->dep_ids && run_parser) { tmp_deps.resize(total); }
+            if (!out->sent_starts && run_parser) { tmp_sents.resize(total); }
             if (!out->pos_ids) { tmp_pos.resize(total); }
             if (!out->morph_ids) { tmp_morph.resize(total); }
             if (!out->lemma_hashes) { tmp_lemma.resize(total); }
@@ -727,6 +810,7 @@ SCI_LG_API int32_t sci_lg_run_batch(
                 scilg::run_attribute_ruler(engine->model, L, in->lowers + s, is_space + s,
                                            p_tags + s, p_pos + s, p_morph + s, p_lem + s, arena);
 
+                if (!run_parser) return;
                 // Assemble [pad | doc_cache] into thread-local arena
                 float* doc_pcache = arena.alloc<float>(size_t(L + 1) * 3072);
                 std::memcpy(doc_pcache, engine->model.parser_pre_pad, 3072 * sizeof(float));
@@ -753,7 +837,42 @@ SCI_LG_API int32_t sci_lg_run_batch(
         return 0;
     }
 
-    // CPU backends
+    // CUDA runs the dense encoders and tagger. Transfer the narrow 96-wide
+    // vectors only for decoding or explicit caller output. Tag-only normally
+    // copies back just one int32 per token. Decoder caches stay per worker.
+    std::vector<float> parser_input, ner_input;
+    std::vector<int32_t> cuda_tags;
+    float* main_vectors = out->tokvecs;
+    int32_t* tag_ids = out->tag_ids;
+    SciLgTimings gpu_times{};
+    if (use_cuda) {
+        auto view = *in;
+        view.row_ids = row_ids;
+        auto encode = [&](bool ner, float* vecs, int32_t* tags) {
+            char error[512]{};
+            int rc = engine->cuda->encode(engine->cuda->ctx, ner, &view, vecs, tags,
+                                          &gpu_times, error, sizeof(error));
+            if (rc != 0) engine->last_error = error;
+            return rc;
+        };
+        if (run_main) {
+            if (!tag_ids) {
+                cuda_tags.resize(total);
+                tag_ids = cuda_tags.data();
+            }
+            if (run_parser && !main_vectors) {
+                parser_input.resize(size_t(total) * 96);
+                main_vectors = parser_input.data();
+            }
+            if (int rc = encode(false, main_vectors, tag_ids)) return rc;
+        }
+        if (run_ner) {
+            ner_input.resize(size_t(total) * 96);
+            if (int rc = encode(true, ner_input.data(), nullptr)) return rc;
+        }
+    }
+
+    // Shared CPU stages
     const bool i8_t2v  = (backend == SCI_LG_BACKEND_CPU_INT8_ALL || backend == SCI_LG_BACKEND_CPU_INT8_MIXED);
     const bool i8_head = (backend == SCI_LG_BACKEND_CPU_INT8_ALL);
 
@@ -772,12 +891,14 @@ SCI_LG_API int32_t sci_lg_run_batch(
 
         if (run_main) {
             auto t0 = std::chrono::steady_clock::now();
-            float* tokvecs = out->tokvecs ? (out->tokvecs + size_t(s) * 96) : arena.alloc<float>(size_t(L) * 96);
-            scilg::run_tok2vec_doc(engine->model, engine->model.t2v_main, i8_t2v, L,
-                                   in->feats + size_t(s) * 6, row_ids + s, tokvecs, arena);
-
-            int32_t* tags = out->tag_ids ? (out->tag_ids + s) : arena.alloc<int32_t>(L);
-            scilg::run_tagger(engine->model, i8_head, L, tokvecs, tags, arena);
+            float* tokvecs = main_vectors ? main_vectors + size_t(s) * 96 : nullptr;
+            int32_t* tags = tag_ids ? tag_ids + s : arena.alloc<int32_t>(L);
+            if (!use_cuda) {
+                if (!tokvecs) tokvecs = arena.alloc<float>(size_t(L) * 96);
+                scilg::run_tok2vec_doc(engine->model, engine->model.t2v_main, i8_t2v, L,
+                                       in->feats + size_t(s) * 6, row_ids + s, tokvecs, arena);
+                scilg::run_tagger(engine->model, i8_head, L, tokvecs, tags, arena);
+            }
             auto t1 = std::chrono::steady_clock::now();
             local_dense_us += std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
 
@@ -809,9 +930,11 @@ SCI_LG_API int32_t sci_lg_run_batch(
 
         if (run_ner) {
             auto t0 = std::chrono::steady_clock::now();
-            float* ntv = arena.alloc<float>(size_t(L) * 96);
-            scilg::run_tok2vec_doc(engine->model, engine->model.t2v_ner, i8_t2v, L,
-                                   in->feats + size_t(s) * 6, row_ids + s, ntv, arena);
+            float* ntv = use_cuda ? ner_input.data() + size_t(s) * 96 : arena.alloc<float>(size_t(L) * 96);
+            if (!use_cuda) {
+                scilg::run_tok2vec_doc(engine->model, engine->model.t2v_ner, i8_t2v, L,
+                                       in->feats + size_t(s) * 6, row_ids + s, ntv, arena);
+            }
             float* ncache = arena.alloc<float>(size_t(L + 1) * 1152);
             scilg::run_precompute_affine(engine->model.ner_t2v_f32, engine->model.ner_t2v_i8,
                                          engine->model.ner_pre_f32, engine->model.ner_pre_i8,
@@ -833,9 +956,9 @@ SCI_LG_API int32_t sci_lg_run_batch(
     if (timings) {
         double nt = static_cast<double>(engine->pool->size());
         timings->total_ms      = t_end - t_start;
-        timings->dense_ms      = (dense_us.load() / 1000.0) / nt;
+        timings->dense_ms      = gpu_times.dense_ms + (dense_us.load() / 1000.0) / nt;
         timings->transition_ms = (trans_us.load() / 1000.0) / nt;
-        timings->h2d_d2h_ms    = 0.0;
+        timings->h2d_d2h_ms    = gpu_times.h2d_d2h_ms;
     }
     return 0;
 }
@@ -850,7 +973,8 @@ SCI_LG_API int32_t sci_lg_lemmatize_token(
     int32_t      out_cap
 ) {
     if (!engine) return -1;
-    std::string lem = scilg::lemmatize_en_token(engine->model, text, pos_id, morph_id, ar_lemma_hash);
+    std::string lem = ar_lemma_hash ? sci_lg_get_label(engine, 4, ar_lemma_hash)
+                                    : scilg::lemmatize_en_token(engine->model, text, pos_id, morph_id, 0);
     int32_t n = static_cast<int32_t>(lem.size());
     if (out_buf && out_cap > 0) {
         int32_t copy_n = (n < out_cap - 1) ? n : (out_cap - 1);

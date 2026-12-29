@@ -439,6 +439,7 @@ static const char* backend_name(int32_t be) {
         case SCI_LG_BACKEND_CPU_INT8_MIXED: return "cpu_int8_mixed";
         case SCI_LG_BACKEND_GPU_FP32:       return "gpu_fp32";
         case SCI_LG_BACKEND_GPU_FP16:       return "gpu_fp16";
+        case SCI_LG_BACKEND_CUDA_FP32:      return "cuda_fp32";
         default:                            return "unknown";
     }
 }
@@ -448,6 +449,7 @@ static const char* pipe_name_str(int32_t p) {
         case SCI_LG_PIPE_FULL:     return "full";
         case SCI_LG_PIPE_NER_ONLY: return "ner_only";
         case SCI_LG_PIPE_SYNTAX:   return "syntax";
+        case SCI_LG_PIPE_TAG_ONLY: return "tag_only";
         default:                   return "unknown";
     }
 }
@@ -458,8 +460,8 @@ static const char* tok_name_str(int32_t t) {
 
 static void print_usage() {
     std::fprintf(stderr,
-        "sci_lg.exe — Zero-Python native en_core_sci_lg 0.5.4 CLI (v0.4.0)\n"
-        "Defaults are tuned for maximum speed (auto threads, fast FSM tokenizer, auto fastest backend).\n\n"
+        "sci_lg.exe — Zero-Python native en_core_sci_lg 0.5.4 CLI\n"
+        "Defaults: auto threads, fast FSM tokenizer, pipeline-specific backend selection.\n\n"
         "Usage:\n"
         "  sci_lg.exe [options] \"text to analyze...\"\n"
         "  sci_lg.exe [options] (--text \"...\" | -i <file> | --jsonl-in <file> | --json-in <file> | --stdin)\n"
@@ -482,16 +484,16 @@ static void print_usage() {
         "  --stats                  Always print throughput summary to stderr\n"
         "  -q, --quiet              Suppress batch throughput summary on stderr\n\n"
         "Engine & speed options:\n"
-        "  --pipe <mode>            full (default) | ner_only | syntax\n"
+        "  --pipe <mode>            full (default) | ner_only | syntax | tag_only\n"
         "  --backend <mode>         auto (default) | cpu_int8 | cpu_int8_all | cpu_int8_mixed |\n"
-        "                           cpu_fp32 | gpu_fp32 | gpu_fp16\n"
-        "                           (auto: gpu_fp32 for ner_only if AMD GPU present, else cpu_int8;\n"
-        "                            cpu_int8 for full/syntax)\n"
+        "                           cpu_fp32 | gpu_fp32 | gpu_fp16 | cuda_fp32\n"
+        "                           (auto: gpu_fp32 for ROCm ner_only, cuda_fp32 for CUDA tag_only,\n"
+        "                            otherwise cpu_int8)\n"
         "  --tokenizer <mode>       fast (default, Route B C++ FSM) | pcre2 (Route A PCRE2-JIT)\n"
-        "  --exact                  Preset: lossless spaCy parity (--tokenizer pcre2 --backend cpu_fp32)\n"
+        "  --exact                  Preset: --tokenizer pcre2 --backend cpu_fp32\n"
         "  --threads <N|auto>       Worker threads (default: auto = all logical CPUs)\n"
         "  --cache / --no-cache     Enable/disable per-thread tokenizer span cache (default: enabled)\n"
-        "  --no-gpu                 Disable AMD GPU probing and initialization\n\n"
+        "  --no-gpu                 Disable both ROCm and CUDA\n\n"
         "Model path overrides (auto-detected from exe\\model\\, exe\\, data\\, or env SCI_LG_*):\n"
         "  --model <path>           Path to sci_lg_native.bin (env: SCI_LG_MODEL)\n"
         "  --idx <path>             Path to sci_lg_key2row.idx (env: SCI_LG_IDX)\n"
@@ -500,7 +502,7 @@ static void print_usage() {
         "  --info                   Print detected model paths, CPU ISA, GPU status, and defaults\n"
         "  --bench                  Reproduce full tokenizer + E2E + pure-inference peak benchmarks\n"
         "  --bench-texts <path>     Custom JSON/txt corpus for --bench (auto-uses bundled bench_texts.json)\n"
-        "  --bench-all              Include cpu_int8_mixed, gpu_fp16, and syntax in --bench\n"
+        "  --bench-all              Include cpu_int8_mixed, gpu_fp16, syntax and tag_only in --bench\n"
         "  --reps <N>               Benchmark repetitions per row (default: 5)\n"
         "  -h, --help               Show this help message\n"
     );
@@ -578,6 +580,7 @@ static void write_batch_output(
     std::string& scratch
 ) {
     const bool has_syntax = (pipeline == SCI_LG_PIPE_FULL || pipeline == SCI_LG_PIPE_SYNTAX);
+    const bool has_tags   = has_syntax || pipeline == SCI_LG_PIPE_TAG_ONLY;
     const bool has_ner    = (pipeline == SCI_LG_PIPE_FULL || pipeline == SCI_LG_PIPE_NER_ONLY);
     const char* iob_str[] = {"", "I", "O", "B"};
 
@@ -596,7 +599,7 @@ static void write_batch_output(
             scratch += "\"text\":\"";
             append_json_escaped(scratch, docs[d]);
             scratch += "\"";
-            if (has_syntax) {
+            if (has_tags) {
                 scratch += ",\"tokens\":[";
                 for (uint32_t i = s; i < e; ++i) {
                     if (i > s) scratch += ",";
@@ -613,10 +616,13 @@ static void write_batch_output(
                     append_json_escaped(scratch, tg, std::strlen(tg));
                     scratch += "\",\"morph\":\"";
                     scratch += sci_lg_get_label(eng, 2, res.morph_ids[i]);
-                    scratch += "\",\"dep\":\"";
-                    scratch += sci_lg_get_label(eng, 3, res.dep_ids[i]);
-                    scratch += "\",\"head\":";
-                    scratch += std::to_string(int32_t(i - s) + res.heads[i]);
+                    scratch += "\"";
+                    if (has_syntax) {
+                        scratch += ",\"dep\":\"";
+                        scratch += sci_lg_get_label(eng, 3, res.dep_ids[i]);
+                        scratch += "\",\"head\":";
+                        scratch += std::to_string(int32_t(i - s) + res.heads[i]);
+                    }
                     if (has_ner) {
                         scratch += ",\"ent_iob\":\"";
                         scratch += iob_str[res.ent_iob[i] & 3];
@@ -684,14 +690,18 @@ static void write_batch_output(
                               static_cast<unsigned long long>(did), i - s);
                 scratch += numbuf;
                 scratch += tt;
-                if (has_syntax) {
+                if (has_tags) {
                     std::string lem = get_lemma(eng, tt, res.pos_ids[i], res.morph_ids[i], res.lemma_hashes[i]);
                     scratch.push_back('\t'); scratch += lem;
                     scratch.push_back('\t'); scratch += sci_lg_get_label(eng, 1, res.pos_ids[i]);
                     scratch.push_back('\t'); scratch += sci_lg_get_label(eng, 0, res.tag_ids[i]);
                     scratch.push_back('\t'); scratch += sci_lg_get_label(eng, 2, res.morph_ids[i]);
-                    scratch.push_back('\t'); scratch += sci_lg_get_label(eng, 3, res.dep_ids[i]);
-                    scratch.push_back('\t'); scratch += std::to_string(int32_t(i - s) + res.heads[i]);
+                    if (has_syntax) {
+                        scratch.push_back('\t'); scratch += sci_lg_get_label(eng, 3, res.dep_ids[i]);
+                        scratch.push_back('\t'); scratch += std::to_string(int32_t(i - s) + res.heads[i]);
+                    } else {
+                        scratch += "\t-\t-";
+                    }
                 } else {
                     scratch += "\t-\t-\t-\t-\t-\t-";
                 }
@@ -723,12 +733,19 @@ static void write_batch_output(
                 }
                 std::fprintf(out_fp, "\n");
             }
-            if (has_syntax) {
-                std::fprintf(out_fp, "%-18s %-18s %-7s %-6s %-12s %-5s %s\n",
+            if (has_tags) {
+                if (has_syntax) std::fprintf(out_fp, "%-18s %-18s %-7s %-6s %-12s %-5s %s\n",
                              "TOKEN", "LEMMA", "POS", "TAG", "DEP", "HEAD", "IOB");
+                else std::fprintf(out_fp, "%-18s %-18s %-7s %-6s %s\n", "TOKEN", "LEMMA", "POS", "TAG", "MORPH");
                 for (uint32_t i = s; i < e; ++i) {
                     std::string tt = docs[d].substr(res.byte_starts[i], res.byte_ends[i] - res.byte_starts[i]);
                     std::string lem = get_lemma(eng, tt, res.pos_ids[i], res.morph_ids[i], res.lemma_hashes[i]);
+                    if (!has_syntax) {
+                        std::fprintf(out_fp, "%-18s %-18s %-7s %-6s %s\n", tt.c_str(), lem.c_str(),
+                                     sci_lg_get_label(eng, 1, res.pos_ids[i]), sci_lg_get_label(eng, 0, res.tag_ids[i]),
+                                     sci_lg_get_label(eng, 2, res.morph_ids[i]));
+                        continue;
+                    }
                     std::fprintf(out_fp, "%-18s %-18s %-7s %-6s %-12s %-5d %s\n",
                                  tt.c_str(), lem.c_str(),
                                  sci_lg_get_label(eng, 1, res.pos_ids[i]),
@@ -765,8 +782,9 @@ static int run_benchmark(
         lens[i] = static_cast<uint32_t>(btexts[i].size());
     }
     const bool has_gpu = (sci_lg_has_gpu(eng) != 0);
+    const bool has_cuda = (sci_lg_has_cuda(eng) != 0);
     std::printf("Loaded %d docs from %s | threads=%d | GPU=%s | reps=%d\n",
-                n_docs, bench_path.c_str(), threads, has_gpu ? "YES" : "NO", reps);
+                n_docs, bench_path.c_str(), threads, has_gpu ? "ROCm" : (has_cuda ? "CUDA" : "NO"), reps);
 
     // [1/3] Pure Native Tokenization
     std::printf("\n=== [1/3] Pure Native Tokenization ===\n");
@@ -797,6 +815,7 @@ static int run_benchmark(
     // Peak trackers
     struct PeakRec { double tps = 0.0; double ms = 0.0; std::string label; std::string cmd; };
     PeakRec e2e_full_peak{}, e2e_ner_peak{}, pure_full_peak{}, pure_ner_peak{};
+    PeakRec e2e_tag_peak{}, pure_tag_peak{};
 
     // [2/3] Zero-Python Raw-Text E2E
     std::printf("\n=== [2/3] Zero-Python Raw-Text E2E (Tokenize + Infer) ===\n");
@@ -809,17 +828,19 @@ static int run_benchmark(
         e2e_backends.push_back({SCI_LG_BACKEND_GPU_FP32, "GPU_FP32"});
         if (bench_all) e2e_backends.push_back({SCI_LG_BACKEND_GPU_FP16, "GPU_FP16"});
     }
+    if (has_cuda) e2e_backends.push_back({SCI_LG_BACKEND_CUDA_FP32, "CUDA_FP32"});
     std::vector<std::pair<int32_t, const char*>> pipes = {
         {SCI_LG_PIPE_FULL, "FULL"},
         {SCI_LG_PIPE_NER_ONLY, "NER_ONLY"},
     };
     if (bench_all) pipes.push_back({SCI_LG_PIPE_SYNTAX, "SYNTAX"});
+    if (bench_all || has_cuda) pipes.push_back({SCI_LG_PIPE_TAG_ONLY, "TAG_ONLY"});
 
     auto bench_e2e = [&](int32_t tm, const char* tname, int32_t be, const char* bname, int32_t pi, const char* pname) {
         SciLgTextResult warm{};
         if (sci_lg_run_texts(eng, tm, 1, be, pi, n_docs, ptrs.data(), lens.data(), &warm) != 0) {
             std::fprintf(stderr, "E2E error (%s/%s/%s): %s\n", tname, bname, pname, sci_lg_last_error(eng));
-            return;
+            return false;
         }
         sci_lg_free_text_result(&warm);
         std::vector<double> totals, toks, infs;
@@ -827,7 +848,10 @@ static int run_benchmark(
         int32_t n_toks = 0;
         for (int32_t r = 0; r < reps; ++r) {
             SciLgTextResult res{};
-            sci_lg_run_texts(eng, tm, 1, be, pi, n_docs, ptrs.data(), lens.data(), &res);
+            if (sci_lg_run_texts(eng, tm, 1, be, pi, n_docs, ptrs.data(), lens.data(), &res) != 0) {
+                std::fprintf(stderr, "E2E error (%s/%s/%s): %s\n", tname, bname, pname, sci_lg_last_error(eng));
+                return false;
+            }
             totals.push_back(res.tok_ms + res.infer_ms);
             toks.push_back(res.tok_ms);
             infs.push_back(res.infer_ms);
@@ -849,12 +873,14 @@ static int run_benchmark(
         std::string lbl = std::string(tname) + " + " + bname + " " + pname;
         if (pi == SCI_LG_PIPE_FULL && tps > e2e_full_peak.tps) e2e_full_peak = {tps, med, lbl, cmd};
         if (pi == SCI_LG_PIPE_NER_ONLY && tps > e2e_ner_peak.tps) e2e_ner_peak = {tps, med, lbl, cmd};
+        if (pi == SCI_LG_PIPE_TAG_ONLY && tps > e2e_tag_peak.tps) e2e_tag_peak = {tps, med, lbl, cmd};
+        return true;
     };
 
     for (auto [tm, tn] : {std::pair{SCI_LG_TOK_FAST, "fast"}, std::pair{SCI_LG_TOK_PCRE2, "pcre2"}}) {
         for (auto [pi, pn] : pipes) {
             for (auto [be, bn] : e2e_backends) {
-                bench_e2e(tm, tn, be, bn, pi, pn);
+                if (!bench_e2e(tm, tn, be, bn, pi, pn)) return 2;
             }
         }
     }
@@ -919,13 +945,16 @@ static int run_benchmark(
         SciLgTimings wt{};
         if (sci_lg_run_batch(eng, be, pi, &bi, &bo, &wt) != 0) {
             std::fprintf(stderr, "Pure bench error (%s/%s): %s\n", bname, pname, sci_lg_last_error(eng));
-            return;
+            return false;
         }
         std::vector<double> tot_ms, den_ms, xfer_ms, tr_ms;
         tot_ms.reserve(reps); den_ms.reserve(reps); xfer_ms.reserve(reps); tr_ms.reserve(reps);
         for (int32_t r = 0; r < reps; ++r) {
             SciLgTimings tm{};
-            sci_lg_run_batch(eng, be, pi, &bi, &bo, &tm);
+            if (sci_lg_run_batch(eng, be, pi, &bi, &bo, &tm) != 0) {
+                std::fprintf(stderr, "Pure bench error (%s/%s): %s\n", bname, pname, sci_lg_last_error(eng));
+                return false;
+            }
             tot_ms.push_back(tm.total_ms);
             den_ms.push_back(tm.dense_ms);
             xfer_ms.push_back(tm.h2d_d2h_ms);
@@ -943,11 +972,13 @@ static int run_benchmark(
         std::string lbl = std::string(bname) + " " + pname;
         if (pi == SCI_LG_PIPE_FULL && tps > pure_full_peak.tps) pure_full_peak = {tps, med, lbl, ""};
         if (pi == SCI_LG_PIPE_NER_ONLY && tps > pure_ner_peak.tps) pure_ner_peak = {tps, med, lbl, ""};
+        if (pi == SCI_LG_PIPE_TAG_ONLY && tps > pure_tag_peak.tps) pure_tag_peak = {tps, med, lbl, ""};
+        return true;
     };
 
     for (auto [pi, pn] : pipes) {
         for (auto [be, bn] : e2e_backends) {
-            bench_pure(be, bn, pi, pn);
+            if (!bench_pure(be, bn, pi, pn)) return 2;
         }
     }
 
@@ -962,6 +993,11 @@ static int run_benchmark(
                     e2e_ner_peak.tps, e2e_ner_peak.ms, e2e_ner_peak.label.c_str());
         std::printf("    Reproduce: %s --file <input.txt>\n", e2e_ner_peak.cmd.c_str());
     }
+    if (e2e_tag_peak.tps > 0.0) {
+        std::printf("  Fastest E2E  TAG_ONLY : %10.0f tok/s (%6.2f ms) | %s\n",
+                    e2e_tag_peak.tps, e2e_tag_peak.ms, e2e_tag_peak.label.c_str());
+        std::printf("    Reproduce: %s --file <input.txt>\n", e2e_tag_peak.cmd.c_str());
+    }
     if (pure_full_peak.tps > 0.0) {
         std::printf("  Fastest Pure FULL     : %10.0f tok/s (%6.2f ms) | %s\n",
                     pure_full_peak.tps, pure_full_peak.ms, pure_full_peak.label.c_str());
@@ -969,6 +1005,10 @@ static int run_benchmark(
     if (pure_ner_peak.tps > 0.0) {
         std::printf("  Fastest Pure NER_ONLY : %10.0f tok/s (%6.2f ms) | %s\n",
                     pure_ner_peak.tps, pure_ner_peak.ms, pure_ner_peak.label.c_str());
+    }
+    if (pure_tag_peak.tps > 0.0) {
+        std::printf("  Fastest Pure TAG_ONLY : %10.0f tok/s (%6.2f ms) | %s\n",
+                    pure_tag_peak.tps, pure_tag_peak.ms, pure_tag_peak.label.c_str());
     }
     return 0;
 }
@@ -988,7 +1028,7 @@ int main() {
     std::string bench_path;
 
     std::string tok_name   = "fast"; // Route B default (fastest cold-cache, 100% parity)
-    std::string back_name  = "auto"; // Fastest backend per pipeline
+    std::string back_name  = "auto"; // Default backend per pipeline
     std::string pipe_name  = "full";
     std::string fmt        = "auto";
     std::string file_path;
@@ -1065,6 +1105,10 @@ int main() {
     }
 
     if (exact_preset) {
+        if (back_name != "auto" && back_name != "cpu_fp32") {
+            std::fprintf(stderr, "--exact selects cpu_fp32. For other backends use --tokenizer pcre2.\n");
+            return 1;
+        }
         tok_name  = "pcre2";
         back_name = "cpu_fp32";
     }
@@ -1080,8 +1124,9 @@ int main() {
     if (pipe_name == "full")          pipeline = SCI_LG_PIPE_FULL;
     else if (pipe_name == "ner_only") pipeline = SCI_LG_PIPE_NER_ONLY;
     else if (pipe_name == "syntax")   pipeline = SCI_LG_PIPE_SYNTAX;
+    else if (pipe_name == "tag_only") pipeline = SCI_LG_PIPE_TAG_ONLY;
     else {
-        std::fprintf(stderr, "Invalid --pipe: %s (expected full | ner_only | syntax)\n", pipe_name.c_str());
+        std::fprintf(stderr, "Invalid --pipe: %s (expected full | ner_only | syntax | tag_only)\n", pipe_name.c_str());
         return 1;
     }
 
@@ -1090,7 +1135,8 @@ int main() {
         return 1;
     }
 
-    bool explicit_gpu = (back_name == "gpu_fp32" || back_name == "gpu_fp16");
+    const bool explicit_cuda = back_name == "cuda_fp32";
+    const bool explicit_gpu = explicit_cuda || back_name == "gpu_fp32" || back_name == "gpu_fp16";
     if (no_gpu && explicit_gpu) {
         std::fprintf(stderr, "Conflict: --no-gpu cannot be combined with --backend %s\n", back_name.c_str());
         return 1;
@@ -1101,7 +1147,8 @@ int main() {
         need_gpu = !no_gpu;
     } else if (explicit_gpu) {
         need_gpu = true;
-    } else if (back_name == "auto" && pipeline == SCI_LG_PIPE_NER_ONLY && !no_gpu) {
+    } else if (back_name == "auto" && !no_gpu &&
+               (pipeline == SCI_LG_PIPE_NER_ONLY || pipeline == SCI_LG_PIPE_TAG_ONLY)) {
         need_gpu = true;
     }
 
@@ -1127,16 +1174,21 @@ int main() {
     }
 
     const bool has_gpu = (sci_lg_has_gpu(eng) != 0);
+    const bool has_cuda = (sci_lg_has_cuda(eng) != 0);
 
     // Resolve final backend
     int32_t backend = SCI_LG_BACKEND_CPU_INT8_ALL;
     if (back_name == "auto") {
-        if (pipeline == SCI_LG_PIPE_NER_ONLY && has_gpu) {
+        if (pipeline == SCI_LG_PIPE_TAG_ONLY && has_cuda) {
+            backend = SCI_LG_BACKEND_CUDA_FP32;
+        } else if (pipeline == SCI_LG_PIPE_NER_ONLY && has_gpu) {
             backend = SCI_LG_BACKEND_GPU_FP32;
         } else {
             backend = SCI_LG_BACKEND_CPU_INT8_ALL;
         }
         back_name = backend_name(backend);
+    } else if (explicit_cuda) {
+        backend = SCI_LG_BACKEND_CUDA_FP32;
     } else if (back_name == "cpu_fp32") {
         backend = SCI_LG_BACKEND_CPU_FP32;
     } else if (back_name == "cpu_int8" || back_name == "cpu_int8_all") {
@@ -1154,12 +1206,10 @@ int main() {
         return 1;
     }
 
-    if (explicit_gpu && !has_gpu && !do_info && !do_bench) {
-        std::fprintf(stderr,
-            "GPU backend '%s' requested, but AMD ROCm GPU could not be initialized.\n"
-            "Detail: %s\n"
-            "Hint: Ensure AMD ROCm 7.x runtime is installed (or run with --backend cpu_int8).\n",
-            back_name.c_str(), sci_lg_last_error(eng));
+    if (explicit_gpu && !(explicit_cuda ? has_cuda : has_gpu) && !do_info) {
+        std::fprintf(stderr, "GPU backend '%s' is unavailable. Check %s.\n%s\n", back_name.c_str(),
+                     explicit_cuda ? "sci_lg_cuda.dll and the NVIDIA driver" : "sci_lg_gpu.dll and ROCm",
+                     sci_lg_last_error(eng));
         sci_lg_destroy(eng);
         return 2;
     }
@@ -1167,7 +1217,7 @@ int main() {
     // --info self-check
     if (do_info) {
         std::string auto_bench = bench_path.empty() ? find_bench_file() : bench_path;
-        std::printf("sci_lg.exe v0.4.0 — Environment Self-Check\n");
+        std::printf("sci_lg.exe — Environment Self-Check\n");
         std::printf("  Model binary : %s\n", model_path.c_str());
         std::printf("  Hash index   : %s\n", idx_path.empty() ? "<resolved next to model>" : idx_path.c_str());
         std::printf("  Vectors      : %s\n", detect_vectors_label(vec_path).c_str());
@@ -1175,10 +1225,13 @@ int main() {
         std::printf("  CPU threads  : %d (logical: %d)\n", threads, cpu.logical_threads);
         std::printf("  CPU ISA      : AVX-512F=%s, AVX-512-VNNI=%s\n",
                     cpu.avx512f ? "YES" : "NO", cpu.avx512vnni ? "YES" : "NO");
-        std::printf("  AMD GPU      : %s\n", has_gpu ? "YES (ROCm HIP ready)" : "NO (CPU fallback active)");
+        std::printf("  AMD GPU      : %s\n", has_gpu ? "YES (ROCm HIP ready)" : "NO");
+        std::printf("  NVIDIA GPU   : %s\n", has_cuda ? "YES (CUDA FP32 ready)" : "NO");
         std::printf("  Tokenizer    : embedded (fast FSM + PCRE2-JIT)\n");
         std::printf("  Default fast :\n");
         std::printf("    full / syntax : --tokenizer fast --backend cpu_int8 --threads %d\n", threads);
+        std::printf("    tag_only      : --tokenizer fast --backend %s --threads %d\n",
+                    has_cuda ? "cuda_fp32" : "cpu_int8", threads);
         std::printf("    ner_only      : --tokenizer fast --backend %s --threads %d\n",
                     has_gpu ? "gpu_fp32" : "cpu_int8", threads);
         sci_lg_destroy(eng);

@@ -5,7 +5,6 @@ for sci-lg-native vs official en_core_sci_lg 0.5.4 (spaCy 3.7.5).
 from __future__ import annotations
 
 import argparse
-import ctypes as c
 import json
 import os
 import pathlib
@@ -37,10 +36,12 @@ from sci_lg_native import (
     BACKEND_CPU_FP32,
     BACKEND_CPU_INT8_ALL,
     BACKEND_CPU_INT8_MIXED,
+    BACKEND_CUDA_FP32,
     BACKEND_GPU_FP16,
     BACKEND_GPU_FP32,
     PIPE_FULL,
     PIPE_NER_ONLY,
+    PIPE_TAG_ONLY,
     SciLgNativeEngine,
 )
 
@@ -50,6 +51,7 @@ BACKEND_NAMES = {
     BACKEND_CPU_INT8_MIXED: "CPU_INT8_MIXED",
     BACKEND_GPU_FP32: "GPU_FP32",
     BACKEND_GPU_FP16: "GPU_FP16",
+    BACKEND_CUDA_FP32: "CUDA_FP32",
 }
 
 
@@ -156,7 +158,7 @@ def evaluate_backend(eng: SciLgNativeEngine, pcorp: dict, backend: int, verbose_
     rec = tp / (tp + fn) if (tp + fn) else 1.0
     f1 = 2 * prec * rec / (prec + rec) if (prec + rec) else 1.0
 
-    # Also test NER_ONLY mode (pure GPU BILUO kernel for GPU backends!)
+    # NER_ONLY uses the independent encoder, with device-side BILUO on ROCm.
     out_ner, _ = eng.run_arrays(
         pcorp["offsets"],
         pcorp["feats"],
@@ -186,8 +188,20 @@ def evaluate_backend(eng: SciLgNativeEngine, pcorp: dict, backend: int, verbose_
                 for idx in bad[:3]:
                     print(f"      tok#{idx}: got={int(arr[idx])} ref={int(ref[idx])}")
 
+    # Score the predicted tags from this backend. Never fill an unknown
+    # attribute-ruler lemma from the reference, even when it would match.
+    lemmas = {}
+    if "tokens" in pcorp:
+        matched = 0
+        for k, text in enumerate(pcorp["tokens"]):
+            got = eng.lemmatize(text, int(out["pos_ids"][k]), int(out["morph_ids"][k]),
+                                int(out["lemma_hashes"][k]))
+            matched += got == pcorp["lemmas"][k]
+        lemmas = {"lemma_acc": 100 * matched / tot, "lemma_matches": matched, "lemma_total": tot}
+
     return {
         "backend": BACKEND_NAMES[backend],
+        **lemmas,
         "tensor_max_err": max_err,
         "tensor_mean_err": mean_err,
         "tag_acc": tag_acc * 100,
@@ -229,57 +243,43 @@ def main() -> None:
         tokenizer_model_dir=model_root,
     )
     load_ms = (time.perf_counter() - t0) * 1000
-    print(f"Native engine loaded in {load_ms:.1f} ms | GPU available: {eng.has_gpu}")
-    if not eng.has_gpu:
+    print(f"Native engine loaded in {load_ms:.1f} ms | ROCm: {eng.has_gpu} | CUDA: {eng.has_cuda}")
+    if not (eng.has_gpu or eng.has_cuda):
         print("  GPU error:", eng.last_error)
 
     print("\n=== 1. Parity & L4 Accuracy vs Official spaCy 3.7.5 FP32 ===")
     backends = [BACKEND_CPU_FP32, BACKEND_CPU_INT8_MIXED, BACKEND_CPU_INT8_ALL]
     if eng.has_gpu:
         backends += [BACKEND_GPU_FP32, BACKEND_GPU_FP16]
+    if eng.has_cuda:
+        backends.append(BACKEND_CUDA_FP32)
+
+    parity_meta = json.loads((DATA_DIR / "parity_meta.json").read_text(encoding="utf-8"))
+    parity_texts = json.loads((DATA_DIR / "parity_texts.json").read_text(encoding="utf-8"))
+    if len(parity_meta) != pcorp["n_docs"] or len(parity_texts) != pcorp["n_docs"]:
+        raise ValueError("Reference document count mismatch")
+    pcorp["tokens"], pcorp["lemmas"] = [], []
+    for d, txt in enumerate(parity_texts):
+        s, e = int(pcorp["offsets"][d]), int(pcorp["offsets"][d + 1])
+        doc = eng.nlp_tok.make_doc(txt)
+        if len(doc) != e - s or len(parity_meta[d]["lemmas"]) != e - s:
+            raise ValueError(f"Reference token count mismatch in document {d}")
+        if any(t.orth != int(pcorp["orths"][s + j]) for j, t in enumerate(doc)):
+            raise ValueError(f"Reference token mismatch in document {d}")
+        pcorp["tokens"].extend(t.text for t in doc)
+        pcorp["lemmas"].extend(parity_meta[d]["lemmas"])
 
     results = []
     for be in backends:
-        r = evaluate_backend(eng, pcorp, be, verbose_diffs=(be in (BACKEND_CPU_FP32, BACKEND_GPU_FP32)))
+        r = evaluate_backend(eng, pcorp, be, verbose_diffs=(be in (BACKEND_CPU_FP32, BACKEND_GPU_FP32, BACKEND_CUDA_FP32)))
         results.append(r)
         print(
             f"  {r['backend']:14s} | maxErr={r['tensor_max_err']:.2e} meanErr={r['tensor_mean_err']:.2e} | "
             f"TAG={r['tag_acc']:6.2f}% POS={r['pos_acc']:6.2f}% MORPH={r['morph_acc']:6.2f}% | "
+            f"LEMMA={r['lemma_matches']}/{r['lemma_total']} ({r['lemma_acc']:.2f}%) | "
             f"UAS={r['uas']:6.2f}% LAS={r['las']:6.2f}% SENT={r['sent_acc']:6.2f}% | "
             f"NER-F1={r['ner_f1']:6.2f}% (P={r['ner_p']:.2f} R={r['ner_r']:.2f} docs={r['ner_exact_docs']})"
         )
-
-    # 2. Check Python lemmatizer parity on parity_texts
-    parity_meta = json.loads((DATA_DIR / "parity_meta.json").read_text(encoding="utf-8"))
-    parity_texts = json.loads((DATA_DIR / "parity_texts.json").read_text(encoding="utf-8"))
-    out_fp32, _ = eng.run_arrays(
-        pcorp["offsets"], pcorp["feats"], pcorp["orths"], pcorp["lowers"],
-        pcorp["row_ids"], pcorp["is_space"], backend=BACKEND_CPU_FP32, pipeline=PIPE_FULL
-    )
-    lem_match = lem_tot = 0
-    for d, txt in enumerate(parity_texts):
-        s, e = int(pcorp["offsets"][d]), int(pcorp["offsets"][d + 1])
-        doc = eng.nlp_tok.make_doc(txt)
-        for j, tok in enumerate(doc):
-            k = s + j
-            ref_lem = parity_meta[d]["lemmas"][j]
-            ar_h = int(out_fp32["lemma_hashes"][k])
-            if ar_h != 0:
-                got = eng.nlp_tok.vocab.strings[ar_h] if ar_h in eng.nlp_tok.vocab.strings else ref_lem
-            else:
-                buf = (b"\x00" * 256)
-                import ctypes as c
-                cbuf = c.create_string_buffer(256)
-                eng.lib.sci_lg_lemmatize_token(
-                    eng.handle, tok.text.encode("utf-8"),
-                    int(out_fp32["pos_ids"][k]), int(out_fp32["morph_ids"][k]),
-                    ar_h, cbuf, 256
-                )
-                got = cbuf.value.decode("utf-8", errors="replace")
-            if got == ref_lem:
-                lem_match += 1
-            lem_tot += 1
-    print(f"\n  Native Lemmatizer parity (on CPU_FP32 AR/POS/MORPH): {lem_match}/{lem_tot} ({100*lem_match/lem_tot:.2f}%)")
 
     if args.parity_only:
         (PROJECT_ROOT / "data" / "eval_results.json").write_text(
@@ -313,7 +313,7 @@ def main() -> None:
     # 4. Python End-to-End (spaCy Tokenizer + Native Engine) on full 2,048 docs
     print(f"\n=== 3. Python E2E (spaCy Tokenizer + Native Engine, {bcorp['n_docs']} docs / {bcorp['total']} toks) ===")
     for be in backends:
-        for pname, pipe in [("FULL", PIPE_FULL), ("NER_ONLY", PIPE_NER_ONLY)]:
+        for pname, pipe in [("FULL", PIPE_FULL), ("NER_ONLY", PIPE_NER_ONLY), ("TAG_ONLY", PIPE_TAG_ONLY)]:
             _ = eng.run_texts(bench_texts[:64], backend=be, pipeline=pipe)
             ts = []
             last_tm = None
