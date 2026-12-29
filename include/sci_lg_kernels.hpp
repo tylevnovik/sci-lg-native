@@ -20,7 +20,7 @@ struct ScratchArena {
     ScratchArena(const ScratchArena&) = delete;
     ScratchArena& operator=(const ScratchArena&) = delete;
 
-    void reset() noexcept { off = 0; }
+    void reset() noexcept;
 
     void reserve(size_t bytes);
 
@@ -42,10 +42,15 @@ struct ScratchArena {
     void   restore(size_t mark) noexcept { off = mark; }
 
 private:
+    // An allocation made before growth can still be used by the current document.
+    std::vector<uint8_t*> retired;
     void grow(size_t min_cap);
 };
 
 // Exact mirror of thinc/backends/numpy_ops.pyx MurmurHash3_x86_128_uint64
+#ifdef __CUDACC__
+__host__ __device__
+#endif
 inline void murmurhash3_x86_128_u64(uint64_t val, uint32_t seed, uint32_t out[4]) noexcept {
     uint64_t h1 = val;
     h1 *= 0x87c37b91114253d5ULL;

@@ -88,6 +88,8 @@ struct TokenizerData {
     std::vector<CodepointRange> lower_ranges;
     std::vector<CodepointRange> digit_ranges;
     std::vector<CodepointRange> space_ranges;
+    std::vector<CodepointRange> cased_ranges;
+    std::vector<CodepointRange> case_ignorable_ranges;
     std::unordered_map<uint32_t, uint32_t> upper_to_lower;
 
     // ASCII fast lookup flags (0..127)
@@ -107,6 +109,9 @@ struct TokenizerData {
     bool is_cc_alpha_lower(uint32_t cp) const noexcept;
     bool is_cc_alpha_upper(uint32_t cp) const noexcept;
     uint32_t to_lower_cp(uint32_t cp) const noexcept;
+    void append_lower(std::string& dst, const char* text, size_t len,
+                      size_t start, size_t end, uint32_t cp) const;
+    std::string lowercase(std::string_view text) const;
 
     // Exact spaCy hashing & lexical features
     uint64_t spacy_hash(const char* s, size_t len) const noexcept;

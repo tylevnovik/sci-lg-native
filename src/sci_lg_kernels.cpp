@@ -14,7 +14,14 @@ namespace scilg {
 // ============================================================================
 // ScratchArena
 // ============================================================================
+void ScratchArena::reset() noexcept {
+    for (auto* block : retired) _aligned_free(block);
+    retired.clear();
+    off = 0;
+}
+
 ScratchArena::~ScratchArena() {
+    reset();
     if (ptr) {
         _aligned_free(ptr);
         ptr = nullptr;
@@ -29,8 +36,9 @@ void ScratchArena::reserve(size_t bytes) {
     uint8_t* p = static_cast<uint8_t*>(_aligned_malloc(new_cap, 64));
     if (!p) std::abort();
     if (ptr) {
-        if (off > 0) std::memcpy(p, ptr, off);
-        _aligned_free(ptr);
+        // Callers use the raw addresses, so copying bytes cannot move their views.
+        if (off > 0) retired.push_back(ptr);
+        else _aligned_free(ptr);
     }
     ptr = p;
     cap = new_cap;

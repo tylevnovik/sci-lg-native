@@ -511,16 +511,12 @@ void run_ner_decode(
 // ============================================================================
 // Rule-based English Lemmatizer (mirrors EnglishLemmatizer.rule_lemmatize)
 // ============================================================================
-static std::string to_lower_ascii(const char* s) {
-    std::string out(s);
-    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return out;
-}
-
-static bool is_alpha_ascii(const std::string& s) {
+static bool is_alpha(const TokenizerData& tok, const std::string& s) {
     if (s.empty()) return false;
-    for (unsigned char c : s) {
-        if (!std::isalpha(c)) return false;
+    for (size_t i = 0; i < s.size();) {
+        uint32_t cp = utf8_next(s.data(), s.size(), i);
+        if (tok.loaded ? !tok.is_alpha(cp) : (cp >= 128 || !std::isalpha(static_cast<unsigned char>(cp))))
+            return false;
     }
     return true;
 }
@@ -538,8 +534,8 @@ std::string lemmatize_en_token(
     }
     std::string orig(text ? text : "");
     if (pos_id < 0 || size_t(pos_id) >= model.pos_labels.size()) return orig;
-    std::string upos = to_lower_ascii(model.pos_labels[pos_id].c_str());
-    std::string low = to_lower_ascii(orig.c_str());
+    std::string upos = model.tok.lowercase(model.pos_labels[pos_id]);
+    std::string low = model.tok.lowercase(orig);
     if (upos.empty() || upos == "eol" || upos == "space") return low;
 
     int32_t n_morph = static_cast<int32_t>(model.morph_labels.size());
@@ -553,7 +549,7 @@ std::string lemmatize_en_token(
     }
     const LemmaPosTable& tbl = model.lemma_tables[it->second];
 
-    // Check exceptions first (highest priority in spaCy)
+    // The exporter resolves exception ordering against rules and the index.
     auto eit = tbl.exc.find(low);
     if (eit != tbl.exc.end()) return eit->second;
 
@@ -565,7 +561,7 @@ std::string lemmatize_en_token(
             std::memcmp(low.data() + low.size() - old_s.size(), old_s.data(), old_s.size()) == 0) {
             std::string form = low.substr(0, low.size() - old_s.size()) + new_s;
             if (form.empty()) continue;
-            if (!is_alpha_ascii(form) ||
+            if (!is_alpha(model.tok, form) ||
                 std::binary_search(tbl.index_words.begin(), tbl.index_words.end(), form)) {
                 return form;
             } else if (oov_first.empty()) {

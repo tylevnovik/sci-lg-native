@@ -104,6 +104,41 @@ uint32_t TokenizerData::to_lower_cp(uint32_t cp) const noexcept {
     return (it != upper_to_lower.end()) ? it->second : cp;
 }
 
+void TokenizerData::append_lower(std::string& dst, const char* text, size_t len,
+                                 size_t start, size_t end, uint32_t cp) const {
+    if (cp == 0x0130) { // LATIN CAPITAL LETTER I WITH DOT ABOVE
+        dst.push_back('i');
+        utf8_append(dst, 0x0307);
+    } else if (cp == 0x03A3) {
+        // Final_Sigma depends on the source token on both sides, not the
+        // (possibly expanded) lowercase output or the surrounding document.
+        auto cased_neighbour = [&](size_t at, bool previous) {
+            while (previous ? at > 0 : at < len) {
+                const auto c = previous ? utf8_prev(text, at) : utf8_next(text, len, at);
+                // Old exports only carry upper/lower tables.
+                if (cased_ranges.empty()) return is_lower(c) || is_upper(c);
+                if (!in_ranges(case_ignorable_ranges, c)) return in_ranges(cased_ranges, c);
+            }
+            return false;
+        };
+        const bool final_sigma = cased_neighbour(start, true) && !cased_neighbour(end, false);
+        utf8_append(dst, final_sigma ? 0x03C2 : 0x03C3);
+    } else {
+        utf8_append(dst, to_lower_cp(cp));
+    }
+}
+
+std::string TokenizerData::lowercase(std::string_view text) const {
+    std::string result;
+    result.reserve(text.size());
+    for (size_t i = 0; i < text.size();) {
+        size_t start = i;
+        uint32_t cp = utf8_next(text.data(), text.size(), i);
+        append_lower(result, text.data(), text.size(), start, i, cp);
+    }
+    return result;
+}
+
 uint64_t TokenizerData::spacy_hash(const char* s, size_t len) const noexcept {
     if (len == 0) return 0;
     auto it = symbols_by_str.find(std::string(s, len));
@@ -141,7 +176,7 @@ void TokenizerData::compute_token_features(
         ++n_cp;
 
         if (!is_space(cp)) all_space = false;
-        utf8_append(lower_s, to_lower_cp(cp));
+        append_lower(lower_s, s, len, cp_start, pos, cp);
 
         uint32_t sc = cp;
         if (is_alpha(cp)) sc = is_upper(cp) ? 'X' : 'x';

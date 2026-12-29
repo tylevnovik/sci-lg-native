@@ -224,6 +224,13 @@ def _export_tokenizer_and_unicode(model_root: pathlib.Path, vocab) -> tuple[dict
     lower_r = _build_unicode_ranges(str.islower)
     digit_r = _build_unicode_ranges(str.isdigit)
     space_r = _build_unicode_ranges(str.isspace)
+    # Ask the exporting Python runtime which characters count as a cased
+    # neighbour of capital sigma and which ones it skips (e.g. combining marks).
+    # U+0345 is both cased and ignorable. The latter takes priority.
+    cased_r = _build_unicode_ranges(lambda c: (c + "Σ").lower().endswith("ς"))
+    ignored_r = _build_unicode_ranges(
+        lambda c: not (c + "Σ").lower().endswith("ς") and ("A" + c + "Σ").lower().endswith("ς")
+    )
     # Single-codepoint lowercase mapping (fast table for BMP & supplementary)
     upper_to_lower: list[list[int]] = []
     for cp in range(0x110000):
@@ -240,6 +247,8 @@ def _export_tokenizer_and_unicode(model_root: pathlib.Path, vocab) -> tuple[dict
         "lower_ranges": lower_r,
         "digit_ranges": digit_r,
         "space_ranges": space_r,
+        "cased_ranges": cased_r,
+        "case_ignorable_ranges": ignored_r,
         "upper_to_lower": upper_to_lower,
     }
     return tok_meta, symbols_by_str, base_norms, uni_meta
@@ -308,6 +317,23 @@ def build_proj_i8_vectors(
         f.write(main_s.tobytes())
         f.write(ner_q.tobytes())
         f.write(ner_s.tobytes())
+
+
+def resolve_lemma_exceptions(lem, pos: str, entries) -> dict[str, str]:
+    """Store the winning form, using spaCy's rule/index/exception ordering.
+
+    Morphology-dependent base forms are checked before this table at runtime.
+    Empty morphology here deliberately bypasses that shortcut for these POS.
+    """
+    words = sorted(word for word, forms in entries.items() if forms)
+    if not words:
+        return {}
+    doc = spacy.tokens.Doc(lem.vocab, words=words)
+    result = {}
+    for token in doc:
+        token.pos_ = pos.upper()
+        result[token.text] = lem.rule_lemmatize(token)[0]
+    return result
 
 
 def export_model(
@@ -694,7 +720,7 @@ def export_model(
     for pname in lem_pos_names:
         ph = hash_str(pname, vocab)
         rules = [[str(a), str(b)] for a, b in lem_rules_tbl.get(ph, [])]
-        exc = {str(k): str(v[0]) for k, v in lem_exc_tbl.get(ph, {}).items() if v}
+        exc = resolve_lemma_exceptions(lem, pname, lem_exc_tbl.get(ph, {}))
         index = sorted(set(str(w) for w in lem_idx_tbl.get(ph, [])))
         lem_export.append({"pos": pname, "rules": rules, "exc": exc, "index": index})
 

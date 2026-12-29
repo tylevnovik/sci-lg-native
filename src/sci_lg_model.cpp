@@ -607,6 +607,8 @@ bool ModelData::load(const char* model_bin_path, const char* vectors_path, const
         load_ranges(uni_j.at("lower_ranges"), tok.lower_ranges);
         load_ranges(uni_j.at("digit_ranges"), tok.digit_ranges);
         load_ranges(uni_j.at("space_ranges"), tok.space_ranges);
+        load_ranges(uni_j.at("cased_ranges"), tok.cased_ranges);
+        load_ranges(uni_j.at("case_ignorable_ranges"), tok.case_ignorable_ranges);
         for (const auto& kv : uni_j.at("upper_to_lower").arr) {
             tok.upper_to_lower.emplace(static_cast<uint32_t>(kv.arr[0].as_u64()),
                                        static_cast<uint32_t>(kv.arr[1].as_u64()));
